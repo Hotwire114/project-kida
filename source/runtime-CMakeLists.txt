@@ -1,0 +1,647 @@
+cmake_minimum_required(VERSION 3.20)
+project(AtlantisLocalBuild LANGUAGES C CXX)
+# Atlantis Recomp: the native game, built on the player's PC from their own disc
+# (install_game.py, to come). Bring-up stage: plain runtime, no game patches yet.
+set(PSX_RECOMP_UI OFF CACHE BOOL "" FORCE)
+set(PSX_NETPLAY OFF CACHE BOOL "" FORCE)
+set(PSX_REWIND OFF CACHE BOOL "" FORCE)
+set(PSX_OPENXR OFF CACHE BOOL "" FORCE)
+set(PSX_EXECUTION_PROFILE REFERENCE CACHE STRING "" FORCE)
+set(PSX_DEBUG_TOOLS ON CACHE BOOL "" FORCE)
+file(TO_CMAKE_PATH "${PSXRECOMP_ROOT}" PSXRECOMP_ROOT)
+file(TO_CMAKE_PATH "${AT_PRIVATE_ROOT}" AT_PRIVATE_ROOT)
+include("${PSXRECOMP_ROOT}/runtime/runtime.cmake")
+set(_at_overlay_args)
+if(EXISTS "${AT_PRIVATE_ROOT}/stage2/overlays/overlays_static.c")
+  set(_at_overlay_args GAME_OVERLAY_STATIC_C "${AT_PRIVATE_ROOT}/stage2/overlays/overlays_static.c")
+endif()
+psxrecomp_add_game_runtime(at-game PRELOADED_MODS_DIR NONE
+ WINDOW_TITLE "Atlantis: The Lost Empire"
+ DEFAULT_GAME_CONFIG_PATH "game.toml"
+ MAX_PLAYERS 2
+ ${_at_overlay_args}
+ GEN_MARKER "${AT_PRIVATE_ROOT}/framework-generated/SCES_035.33_dispatch.c"
+ GEN_FULL_GLOB "${AT_PRIVATE_ROOT}/framework-generated/SCES_035.33_full_*.c")
+set_target_properties(at-game PROPERTIES OUTPUT_NAME "AtlantisNative")
+option(AT_DEV_BUILD "Developer build: debug port 4370 and the renderer's A/B keys 0-9" OFF)
+if(WIN32)
+  target_link_options(at-game PRIVATE "-Wl,--no-insert-timestamp" "-Wl,--build-id=none")
+endif()
+# 60 FPS (atlantis_pc.c): 60 Hz guest timing.
+target_sources(at-game PRIVATE atlantis_pc.c at_window.cpp at_prompts.c at_pcmenu.c at_achievements.c)
+target_link_libraries(at-game PRIVATE gdi32)
+target_include_directories(at-game PRIVATE "${PSXRECOMP_ROOT}/runtime/include")
+# Player builds (AT_DEV_BUILD off, the default; private/dev.sh turns it on): no localhost debug
+# port (debug_server_init skips its socket, listener and I/O thread; the rest of it still runs)
+# and the runtime's live rendering A/B keys 0-9 are not read (they changed the render scale,
+# filters and more: nothing a player wants).
+if(NOT AT_DEV_BUILD)
+  get_target_property(_at_srcs at-game SOURCES)
+  list(FILTER _at_srcs EXCLUDE REGEX "[/\]runtime[/\]src[/\]main[.]cpp$")
+  list(FILTER _at_srcs EXCLUDE REGEX "[/\]runtime[/\]src[/\]debug_server[.]c$")
+  set_property(TARGET at-game PROPERTY SOURCES "${_at_srcs}")
+  file(READ "${PSXRECOMP_ROOT}/runtime/src/main.cpp" _at_main)
+  set(_at_keys "debug_toggles_on() && debug_toggle_key((int)key, nullptr, 0))")
+  string(FIND "${_at_main}" "${_at_keys}" _at)
+  if(_at LESS 0)
+    message(FATAL_ERROR "Atlantis: runtime main.cpp changed (debug toggle keys)")
+  endif()
+  string(REPLACE "${_at_keys}" "0 && debug_toggle_key((int)key, nullptr, 0))" _at_main "${_at_main}")
+  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/atlantis_main.cpp" "${_at_main}")
+  file(READ "${PSXRECOMP_ROOT}/runtime/src/debug_server.c" _at_dbg)
+  set(_at_listen "    s_listen = socket(AF_INET, SOCK_STREAM, 0);")
+  string(FIND "${_at_dbg}" "${_at_listen}" _at)
+  if(_at LESS 0)
+    message(FATAL_ERROR "Atlantis: runtime debug_server.c changed (listen socket)")
+  endif()
+  # Only the network part goes (socket, bind, listen, the I/O thread): the rest of
+  # debug_server_init still runs. Returning before the socket (where a taken port returns) left
+  # the guest running about 3.6x fast on the title screen in the player build.
+  set(_at_after "    if (!s_frame_history) {\n        s_frame_history =")
+  string(FIND "${_at_dbg}" "${_at_after}" _at_end)
+  if(_at_end LESS _at)
+    message(FATAL_ERROR "Atlantis: runtime debug_server.c changed (init after the listener)")
+  endif()
+  string(SUBSTRING "${_at_dbg}" 0 ${_at} _at_head)
+  string(SUBSTRING "${_at_dbg}" ${_at_end} -1 _at_tail)
+  set(_at_dbg "${_at_head}    fprintf(stdout, \"psxrecomp: debug server off in this release\\n\");\n${_at_tail}")
+  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/atlantis_debug_server.c" "${_at_dbg}")
+  target_sources(at-game PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/atlantis_main.cpp" "${CMAKE_CURRENT_BINARY_DIR}/atlantis_debug_server.c")
+  set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/atlantis_main.cpp" "${CMAKE_CURRENT_BINARY_DIR}/atlantis_debug_server.c" PROPERTIES
+    INCLUDE_DIRECTORIES "${PSXRECOMP_ROOT}/runtime/src")
+  message(STATUS "Atlantis: player build (no debug port, no A/B keys)")
+endif()
+# Generated game and overlay code without the per-block debug hooks (call logging, cycle
+# observers, write traces): the player build's main CPU saving. No struct layout depends on
+# PSX_NO_DEBUG_TOOLS, so these objects link with the debug-tools runtime as before. AT_DEBUG_TOOLS
+# (developer builds, off by default) keeps the write traces for reverse engineering (writers.py).
+option(AT_DEBUG_TOOLS "Atlantis developer build with the debug hooks in the generated code" OFF)
+if(AT_DEBUG_TOOLS)
+  set(_at_nodbg "")
+else()
+  set(_at_nodbg "PSX_NO_DEBUG_TOOLS=1")
+endif()
+get_target_property(_at_sources at-game SOURCES)
+set(_at_generated ${_at_sources})
+list(FILTER _at_generated INCLUDE REGEX "framework-generated[/\]|overlays_static")
+set_source_files_properties(${_at_generated} PROPERTIES COMPILE_DEFINITIONS "${_at_nodbg}")
+set_source_files_properties("${PSXRECOMP_ROOT}/runtime/src/memory.c" PROPERTIES COMPILE_DEFINITIONS "${_at_nodbg}")
+# Steadier, sharper 3D (PGXP): the game projects its 3D vertices with the GTE in a handful of
+# main-executable routines (the level renderers 0x80045000-0x80050000 that the widescreen culling
+# also patches, 0x80051EA4, and the GTE users at 0x8005F4C4 / 0x800611A0) and copies them into GPU
+# packets. Only the generated files holding those routines report their loads and stores to the
+# runtime's precision tracker (PSX_PGXP=1), so each packet vertex keeps its sub-pixel position and
+# depth: no wobbling polygons ([video] geometry_correction) and textures in true perspective
+# ([video] perspective_texturing), both written by the launcher. Visual only: the game still sees
+# integer screen positions, so its culling and logic are unchanged. Files are picked by the
+# routines they contain.
+set(_at_render_markers "/* 0x80045580:" "/* 0x8004629C:" "/* 0x80046A98:" "/* 0x8004B274:" "/* 0x8004C17C:" "/* 0x8004EAD4:" "/* 0x80051EA4:" "/* 0x8005F4C4:" "/* 0x800611A0:")
+set(_at_render_files)
+foreach(_f ${_at_generated})
+  if(_f MATCHES "framework-generated[/\]SCES_035[.]33_full_[0-9]+[.]c$")
+    file(READ "${_f}" _txt)
+    foreach(_m ${_at_render_markers})
+      string(FIND "${_txt}" "${_m}" _at)
+      if(_at GREATER -1)
+        list(APPEND _at_render_files "${_f}")
+        break()
+      endif()
+    endforeach()
+  endif()
+endforeach()
+list(REMOVE_DUPLICATES _at_render_files)
+list(LENGTH _at_render_files _at_render_n)
+if(_at_render_n EQUAL 0)
+  message(FATAL_ERROR "Atlantis: the 3D drawing routines were not found in the generated code")
+endif()
+message(STATUS "Atlantis: precise 3D vertices from ${_at_render_n} generated file(s)")
+set_source_files_properties(${_at_render_files} PROPERTIES COMPILE_DEFINITIONS "${_at_nodbg};PSX_PGXP=1")
+target_link_options(at-game PRIVATE "-Wl,--wrap=psx_video_timing_set_pal" "-Wl,--wrap=func_80070094" "-Wl,--wrap=func_8003EEB4" "-Wl,--wrap=func_8003E8F8" "-Wl,--wrap=func_80054FF4" "-Wl,--wrap=func_8003A220" "-Wl,--wrap=func_800691D8" "-Wl,--wrap=func_80039D74" "-Wl,--wrap=func_80039DD4" "-Wl,--wrap=func_8003F240" "-Wl,--wrap=func_800244D4" "-Wl,--wrap=func_8007020C" "-Wl,--wrap=psx_guest_cycle_scale_vblank" "-Wl,--wrap=func_800541C8" "-Wl,--wrap=func_80012224" "-Wl,--wrap=func_8005C828" "-Wl,--wrap=func_80063DC8")
+# Widescreen pause and backpack (gpu_gl_renderer.c copy). Those screens redraw the frozen game
+# picture from a 512-wide copy in RAM, so the native-wide side bands came out black. Two more
+# modes of the margin-clear op (gr_wide_clear_margins, sides bits): 0x10 makes a
+# wide surface keep a copy of itself (y: the VRAM row of the frame to use);
+# 0x20 draws the kept frame's sides back over rows [y, y+h); 0x80 draws columns
+# [at_frz_rect_x, +at_frz_rect_w) of it into the canonical framebuffer in place of one of the
+# game's 1x sprites, with the game's mask set/check, so the middle is at the internal
+# resolution too. Both draw it the
+# way the game makes its frozen picture (0x8005B524): 5-bit RGB to an 8-bit grey
+# (24R+32G+16B)/9, a grey-ramp palette (index / 8), then the sprite tint (colour: 5-bit
+# channels, x8 = the tint byte). atlantis_pc.c drives them.
+# Each anchor must match once or the configure fails.
+function(at_patch var anchor replacement)
+  string(FIND "${${var}}" "${anchor}" _at)
+  if(_at LESS 0)
+    message(FATAL_ERROR "Atlantis: runtime source changed (patch anchor missing): ${anchor}")
+  endif()
+  string(REPLACE "${anchor}" "${replacement}" _out "${${var}}")
+  set(${var} "${_out}" PARENT_SCOPE)
+endfunction()
+get_target_property(_at_srcs at-game SOURCES)
+list(FILTER _at_srcs EXCLUDE REGEX "[/\]runtime[/\]src[/\]gpu_gl_renderer[.]c$")
+set_property(TARGET at-game PROPERTY SOURCES "${_at_srcs}")
+file(READ "${PSXRECOMP_ROOT}/runtime/src/gpu_gl_renderer.c" _at_gl)
+at_patch(_at_gl [==[static void glb_wide_clear_margins(int base_x, int y, int h, uint16_t color, int sides) {
+    if (!s_raster_ok || s_ws_ablate == 1 || g_wide_off <= 0) return;]==] [==[#define AT_FRZ_N 4
+static GLuint at_frz_fbo[AT_FRZ_N], at_frz_tex[AT_FRZ_N], at_frz_prog;
+static int at_frz_base[AT_FRZ_N], at_frz_w[AT_FRZ_N], at_frz_h[AT_FRZ_N];
+static GLint at_frz_uCol;
+static void *at_frz_ctx;
+static const char *AT_FRZ_FS =     /* the game's own frozen picture (0x8005B524), per pixel */
+    "#version 330\n"
+    "in vec2 v_uv;\n"
+    "out vec4 o;\n"
+    "uniform sampler2D u_tex;\n"
+    "uniform vec4 u_col;\n"
+    "uniform int u_dy;\n"
+    "uniform int u_dx;\n"
+    "uniform float u_a;\n"
+    "void main(){\n"
+    "  vec3 q = floor(texelFetch(u_tex, ivec2(gl_FragCoord.xy) + ivec2(u_dx, u_dy), 0).rgb * 31.0 + 0.05);\n"
+    "  float g5 = floor(floor((24.0*q.r + 32.0*q.g + 16.0*q.b) / 9.0) / 8.0);\n"
+    "  o = vec4(min(floor(g5 * u_col.rgb / 128.0), 31.0) / 31.0, u_a);\n"
+    "}\n";
+static GLint at_frz_uTex, at_frz_uDy, at_frz_uDx, at_frz_uA;
+int at_frz_rect_x, at_frz_rect_w;   /* atlantis_pc.c: op 0x80, the strip's VRAM columns */
+static int at_frz_srcy[AT_FRZ_N];   /* VRAM row of the kept frame (the source half) */
+static void at_wide_freeze(int base_x, int y, int h, uint16_t color, int sides) {
+    flush_flat_batch();
+    flush_tex_batch();
+    flush_cpu_upload();   /* uploads queued before this op land first, as a draw would see them */
+    hiw_flush_queue();
+    GLuint fbo = wide_fbo_for(base_x);
+    if (!fbo) return;
+    if (at_frz_ctx != (void *)s_ctx) {            /* names belong to one context */
+        at_frz_ctx = (void *)s_ctx; at_frz_prog = 0;
+        memset(at_frz_fbo, 0, sizeof at_frz_fbo); memset(at_frz_tex, 0, sizeof at_frz_tex);
+    }
+    const int S = s_out_scale, W = g_wide_w * S, H = VRAM_H * S, M = g_wide_off * S;
+    if (M <= 0 || M * 2 >= W) return;
+    int y0 = y * S, y1 = (y + h) * S;
+    if (y0 < 0) y0 = 0;
+    if (y1 > H) y1 = H;
+    if (y1 <= y0) return;
+    int slot = -1, spare = -1;
+    for (int i = 0; i < AT_FRZ_N; i++) {
+        if (at_frz_tex[i] && at_frz_base[i] == base_x) slot = i;
+        else if (spare < 0 && (!at_frz_tex[i] || i == AT_FRZ_N - 1)) spare = i;
+    }
+    glDisable(GL_SCISSOR_TEST);
+    if (sides & 0x10) {
+        if (slot < 0) slot = spare;
+        if (!at_frz_tex[slot]) {
+            glGenTextures(1, &at_frz_tex[slot]);
+            p_glGenFramebuffers(1, &at_frz_fbo[slot]);
+            at_frz_w[slot] = at_frz_h[slot] = 0;
+        }
+        at_frz_base[slot] = base_x;
+        at_frz_srcy[slot] = y;
+        if (at_frz_w[slot] != W || at_frz_h[slot] != H) {
+            GLint unit = 0, bound = 0;
+            glGetIntegerv(0x84E0, &unit);
+            p_glActiveTexture(PSXGL_TEXTURE0);
+            glGetIntegerv(0x8069, &bound);
+            glBindTexture(GL_TEXTURE_2D, at_frz_tex[slot]);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, W, H, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+            p_glBindFramebuffer(PSXGL_FRAMEBUFFER, at_frz_fbo[slot]);
+            p_glFramebufferTexture2D(PSXGL_FRAMEBUFFER, PSXGL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                                     at_frz_tex[slot], 0);
+            glBindTexture(GL_TEXTURE_2D, (GLuint)bound);
+            p_glActiveTexture((GLenum)unit);
+            at_frz_w[slot] = W; at_frz_h[slot] = H;
+        }
+        wide_blit_center(fbo, base_x, 0, VRAM_H);
+        p_glBindFramebuffer(PSXGL_READ_FRAMEBUFFER, fbo);
+        p_glBindFramebuffer(PSXGL_DRAW_FRAMEBUFFER, at_frz_fbo[slot]);
+        p_glBlitFramebuffer(0, 0, W, H, 0, 0, W, H, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    } else if (slot >= 0 && at_frz_w[slot] == W && at_frz_h[slot] == H) {
+        if ((sides & 0x80) && s_mask_check) rebuild_mask_stencils();   /* as a primitive would */
+        if (!at_frz_prog) {
+            at_frz_prog = build_program(PRESENT_VS, AT_FRZ_FS);
+            if (at_frz_prog) {
+                at_frz_uCol = p_glGetUniformLocation(at_frz_prog, "u_col");
+                at_frz_uTex = p_glGetUniformLocation(at_frz_prog, "u_tex");
+                at_frz_uDy = p_glGetUniformLocation(at_frz_prog, "u_dy");
+                at_frz_uDx = p_glGetUniformLocation(at_frz_prog, "u_dx");
+                at_frz_uA = p_glGetUniformLocation(at_frz_prog, "u_a");
+            }
+        }
+        if (at_frz_prog) {   /* the kept sides, made into the frozen picture */
+            GLint prog = 0, vao = 0, unit = 0, bound = 0;
+            glGetIntegerv(0x8B8D, &prog); glGetIntegerv(0x85B5, &vao);
+            glGetIntegerv(0x84E0, &unit);
+            const GLboolean bl = glIsEnabled(GL_BLEND), st = glIsEnabled(GL_STENCIL_TEST),
+                            dp = glIsEnabled(GL_DEPTH_TEST);
+            p_glActiveTexture(PSXGL_TEXTURE0);
+            glGetIntegerv(0x8069, &bound);
+            glBindTexture(GL_TEXTURE_2D, at_frz_tex[slot]);
+            p_glBindFramebuffer(PSXGL_FRAMEBUFFER, fbo);
+            glViewport(0, 0, W, H);
+            glDisable(GL_STENCIL_TEST); glDisable(GL_DEPTH_TEST); glDisable(GL_BLEND);
+            p_glUseProgram(at_frz_prog);
+            p_glUniform1i(at_frz_uTex, 0);
+            p_glUniform1i(at_frz_uDy, (at_frz_srcy[slot] - y) * S);
+            p_glUniform1i(at_frz_uDx, 0);
+            p_glUniform1f(at_frz_uA, 1.f);
+            p_glUniform4f(at_frz_uCol, (float)((color & 31) * 8), (float)(((color >> 5) & 31) * 8),
+                          (float)(((color >> 10) & 31) * 8), 1.f);
+            p_glBindVertexArray(s_present_vao);
+            glEnable(GL_SCISSOR_TEST);
+            if (sides & 0x80) {
+                const int R = s_hr_scale, x0 = at_frz_rect_x, w0 = at_frz_rect_w;
+                if (!s_hiw && s_hr_fbo && R == S && w0 > 0) {
+                    p_glBindFramebuffer(PSXGL_FRAMEBUFFER, s_hr_fbo);
+                    glViewport(0, 0, VRAM_W * R, VRAM_H * R);
+                    p_glUniform1i(at_frz_uDx, M - base_x * R);
+                    p_glUniform1f(at_frz_uA, s_mask_set ? 1.f : 0.f);
+                    mask_stencil(s_mask_set);
+                    glScissor(x0 * R, y0, w0 * R, y1 - y0); glDrawArrays(GL_TRIANGLES, 0, 3);
+                    glDisable(GL_STENCIL_TEST);
+                    p_glBindFramebuffer(PSXGL_FRAMEBUFFER, fbo);
+                }
+            } else {
+                glScissor(0, y0, M, y1 - y0);     glDrawArrays(GL_TRIANGLES, 0, 3);
+                glScissor(W - M, y0, M, y1 - y0); glDrawArrays(GL_TRIANGLES, 0, 3);
+            }
+            glDisable(GL_SCISSOR_TEST);
+            p_glBindVertexArray((GLuint)vao);
+            p_glUseProgram((GLuint)prog);
+            glBindTexture(GL_TEXTURE_2D, (GLuint)bound);
+            p_glActiveTexture((GLenum)unit);
+            if (bl) glEnable(GL_BLEND);
+            if (st) glEnable(GL_STENCIL_TEST);
+            if (dp) glEnable(GL_DEPTH_TEST);
+        }
+    }
+    p_glBindFramebuffer(PSXGL_FRAMEBUFFER, 0);
+}
+/* Op 0x40: a PC button prompt (at_prompts.c) in place of the font's two icon cells: atlas cell
+ * `color` (6 a row, 128x64 each) drawn over the VRAM rect (x, y, sides >> 8, h) of the hi-res surface,
+ * in draw order, modulated like the sprite it replaces (tint 0x80 = as drawn); the mask bit (alpha) is left as it was. */
+extern const unsigned char *volatile at_glyph_atlas;
+extern volatile int at_glyph_atlas_ver;
+extern volatile int at_glyph_unavailable;
+static GLuint at_gly_tex, at_gly_prog;
+static int at_gly_ver = -1;
+static void *at_gly_ctx;
+static GLint at_gly_uTex, at_gly_uOrg, at_gly_uSize, at_gly_uCell, at_gly_uMod;
+static const char *AT_GLY_FS =
+    "#version 330\n"
+    "in vec2 v_uv;\n"
+    "out vec4 o;\n"
+    "uniform sampler2D u_tex;\n"
+    "uniform vec2 u_org;\n"
+    "uniform vec2 u_size;\n"
+    "uniform vec4 u_cell;\n"
+    "uniform vec4 u_mod;\n"
+    "void main(){\n"
+    "  vec2 t = (gl_FragCoord.xy - u_org) / u_size;\n"
+    "  vec4 c = texture(u_tex, u_cell.xy + clamp(t, 0.0, 1.0) * u_cell.zw);\n"
+    "  o = vec4(min(c.rgb * u_mod.rgb, 1.0), c.a);\n"
+    "}\n";
+static void at_glyph_draw(int x, int y, int w, int h, int cell) {
+    const unsigned char *px = at_glyph_atlas;
+    if (s_hiw || !s_hr_fbo) { at_glyph_unavailable = 1; return; }   /* at_prompts.c goes back to the game's icons */
+    if (!px || w <= 0 || h <= 0) return;
+    flush_flat_batch();
+    flush_tex_batch();
+    flush_cpu_upload();
+    hiw_flush_queue();
+    if (at_gly_ctx != (void *)s_ctx) { at_gly_ctx = (void *)s_ctx; at_gly_prog = 0; at_gly_tex = 0; at_gly_ver = -1; }
+    if (!at_gly_prog) {
+        at_gly_prog = build_program(PRESENT_VS, AT_GLY_FS);
+        if (!at_gly_prog) return;
+        at_gly_uTex = p_glGetUniformLocation(at_gly_prog, "u_tex");
+        at_gly_uOrg = p_glGetUniformLocation(at_gly_prog, "u_org");
+        at_gly_uSize = p_glGetUniformLocation(at_gly_prog, "u_size");
+        at_gly_uCell = p_glGetUniformLocation(at_gly_prog, "u_cell");
+        at_gly_uMod = p_glGetUniformLocation(at_gly_prog, "u_mod");
+    }
+    GLint prog = 0, vao = 0, unit = 0, bound = 0, bs[4], be[2];
+    glGetIntegerv(0x8B8D, &prog); glGetIntegerv(0x85B5, &vao); glGetIntegerv(0x84E0, &unit);
+    glGetIntegerv(0x80C9, &bs[0]); glGetIntegerv(0x80C8, &bs[1]); glGetIntegerv(0x80CB, &bs[2]); glGetIntegerv(0x80CA, &bs[3]);
+    glGetIntegerv(0x8009, &be[0]); glGetIntegerv(0x883D, &be[1]);
+    const GLboolean bl = glIsEnabled(GL_BLEND), st = glIsEnabled(GL_STENCIL_TEST),
+                    dp = glIsEnabled(GL_DEPTH_TEST), sc = glIsEnabled(GL_SCISSOR_TEST);
+    p_glActiveTexture(PSXGL_TEXTURE0);
+    glGetIntegerv(0x8069, &bound);
+    if (!at_gly_tex) glGenTextures(1, &at_gly_tex);
+    glBindTexture(GL_TEXTURE_2D, at_gly_tex);
+    const int ver = at_glyph_atlas_ver;
+    if (at_gly_ver != ver) {
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, 0x812F);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, 0x812F);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 768, 192, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        at_gly_ver = ver;
+    }
+    const int R = s_hr_scale;
+    p_glBindFramebuffer(PSXGL_FRAMEBUFFER, s_hr_fbo);
+    glViewport(0, 0, VRAM_W * R, VRAM_H * R);
+    glDisable(GL_STENCIL_TEST); glDisable(GL_DEPTH_TEST);
+    glEnable(GL_BLEND);
+    p_glBlendEquationSeparate(PSXGL_FUNC_ADD, PSXGL_FUNC_ADD);
+    p_glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+    p_glUseProgram(at_gly_prog);
+    p_glUniform1i(at_gly_uTex, 0);
+    p_glUniform2f(at_gly_uOrg, (float)(x * R), (float)(y * R));
+    p_glUniform2f(at_gly_uSize, (float)(w * R), (float)(h * R));
+    p_glUniform4f(at_gly_uCell, (float)(cell % 6) / 6.f, (float)(cell / 6) / 3.f, 1.f / 6.f, 1.f / 3.f);
+    const float k = s_mod_raw ? 1.f : 1.f / 128.f;   /* the PS1 way: tint 0x80 = full brightness */
+    p_glUniform4f(at_gly_uMod, s_mod_raw ? 1.f : s_mod_r * k, s_mod_raw ? 1.f : s_mod_g * k, s_mod_raw ? 1.f : s_mod_b * k, 1.f);
+    p_glBindVertexArray(s_present_vao);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(x * R, y * R, w * R, h * R);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    if (!sc) glDisable(GL_SCISSOR_TEST);
+    p_glBlendEquationSeparate((GLenum)be[0], (GLenum)be[1]);
+    p_glBlendFuncSeparate((GLenum)bs[0], (GLenum)bs[1], (GLenum)bs[2], (GLenum)bs[3]);
+    if (!bl) glDisable(GL_BLEND);
+    if (st) glEnable(GL_STENCIL_TEST);
+    if (dp) glEnable(GL_DEPTH_TEST);
+    p_glBindVertexArray((GLuint)vao);
+    p_glUseProgram((GLuint)prog);
+    glBindTexture(GL_TEXTURE_2D, (GLuint)bound);
+    p_glActiveTexture((GLenum)unit);
+    p_glBindFramebuffer(PSXGL_FRAMEBUFFER, 0);
+}
+static void glb_wide_clear_margins(int base_x, int y, int h, uint16_t color, int sides) {
+    if (sides & 0x40) { at_glyph_draw(base_x, y, (sides >> 8) & 0xFF, h, color); return; }
+    if (!s_raster_ok || s_ws_ablate == 1 || g_wide_off <= 0) return;
+    if (sides & 0xB0) { at_wide_freeze(base_x, y, h, color, sides); return; }]==])
+# Widescreen menus (ported from Shaolin Recomp): the title and menus are
+# 4:3 art with nothing past their edges, so at a wide aspect they stay 4:3 in the middle and the
+# side space shows the frame itself, scaled to fill the width, blurred and darkened (at_ws_fill):
+# shrunk to a small image (16 taps a texel), Gaussian-blurred both ways (13 taps, sigma 2.5 texels)
+# and drawn over the window at 55% brightness before the frame. 4:3-pinned VRAM presents (menus,
+# loading cards) always; the 4:3 setting keeps its bars.
+at_patch(_at_gl [==[static void present_bezel(int ww, int wh, int lx, int ly, int lw, int lh);]==]
+  [==[static void present_bezel(int ww, int wh, int lx, int ly, int lw, int lh);
+static void at_ws_fill(GLuint tex, float u0, float v0, float u1, float v1, int ww, int wh, int lx);
+int at_menu_fill;   /* atlantis_pc.c: 1 in the front end, where the title menu is a video */
+/* A frame (ARGB) whose picture reaches its top and bottom edges: at least a quarter of rows 4
+ * and h-5 brighter than near-black. */
+static int at_frame_full(const uint32_t *px, int w, int h) {
+    if (!px || w < 8 || h < 16) return 0;
+    const int rows[2] = { 4, h - 5 };
+    for (int r = 0; r < 2; r++) {
+        const uint32_t *row = px + (size_t)rows[r] * (size_t)w;
+        int lit = 0;
+        for (int x = 0; x < w; x++) {
+            const uint32_t c = row[x];
+            if (((c >> 16) & 0xFF) + ((c >> 8) & 0xFF) + (c & 0xFF) > 48) lit++;
+        }
+        if (lit * 4 < w) return 0;
+    }
+    return 1;
+}
+int at_movie_zoom;  /* atlantis_pc.c: 1 at a wide aspect: letterboxed movies are zoomed to fill */
+static int at_row_lit(const uint32_t *row, int w) {
+    int lit = 0;
+    for (int x = 0; x < w; x++) {
+        const uint32_t c = row[x];
+        if (((c >> 16) & 0xFF) + ((c >> 8) & 0xFF) + (c & 0xFF) > 40) lit++;
+    }
+    return lit * 16 >= w;
+}
+/* Movie fit: a movie letterboxed inside its 4:3 frame (black bands top and bottom, near even) is
+ * scaled up and centred on its picture so the picture fills the window: it covers the window when
+ * that cuts at most 8% of the picture's width or height, otherwise it fits inside it. The picture
+ * rectangle (rows and columns not near-black) is the widest extent over the last 64 frames that
+ * showed anything, so fades, dark scenes and text cards do not make it jump; while the extent is
+ * not a letterbox (a text card on black, a full-frame video such as the title menu) the last fit
+ * of this movie is kept, or none. Frames more than half a second apart start a new movie. */
+#define AT_MV_RING 64
+static int s_at_mv_ring[AT_MV_RING][4], s_at_mv_n, s_at_mv_head;
+static int s_at_mv_fit;                      /* a fit of this movie is held */
+static double s_at_mv_k, s_at_mv_cx, s_at_mv_cy;   /* zoom; picture centre in the frame (0..1) */
+static uint64_t s_at_mv_ms;
+static void at_movie_fit(const uint32_t *px, int w, int h, int ww, int wh,
+                         int *lx, int *ly, int *lw, int *lh) {
+    const uint64_t now = (uint64_t)SDL_GetTicks();
+    if (now - s_at_mv_ms > 500) { s_at_mv_n = 0; s_at_mv_head = 0; s_at_mv_fit = 0; }
+    s_at_mv_ms = now;
+    if (!px || w < 8 || h < 16 || *lw < 1 || *lh < 1) return;
+    int top = -1, bot = -1;
+    for (int y = 0; y < h; y++)
+        if (at_row_lit(px + (size_t)y * (size_t)w, w)) { if (top < 0) top = y; bot = y; }
+    if (top >= 0) {
+        int left = -1, right = -1;
+        for (int x = 0; x < w; x++) {
+            int lit = 0;
+            for (int y = top; y <= bot; y++) {
+                const uint32_t c = px[(size_t)y * (size_t)w + (size_t)x];
+                if (((c >> 16) & 0xFF) + ((c >> 8) & 0xFF) + (c & 0xFF) > 40) lit++;
+            }
+            if (lit * 16 >= h) { if (left < 0) left = x; right = x; }
+        }
+        if (left >= 0) {
+            int *e = s_at_mv_ring[s_at_mv_head];
+            e[0] = top; e[1] = bot; e[2] = left; e[3] = right;
+            s_at_mv_head = (s_at_mv_head + 1) % AT_MV_RING;
+            if (s_at_mv_n < AT_MV_RING) s_at_mv_n++;
+        }
+    }
+    if (s_at_mv_n > 0) {
+        int t = h, b = -1, l = w, r = -1;
+        for (int k = 0; k < s_at_mv_n; k++) {
+            const int *e = s_at_mv_ring[k];
+            if (e[0] < t) t = e[0];
+            if (e[1] > b) b = e[1];
+            if (e[2] < l) l = e[2];
+            if (e[3] > r) r = e[3];
+        }
+        const int band = b - t + 1, below = h - 1 - b, off = t - below;
+        if (band * 100 <= h * 92 && band * 10 >= h * 4 &&
+            (off < 0 ? -off : off) * 12 <= h && r > l) {
+            const double pw = (double)*lw * (double)(r - l + 1) / (double)w;
+            const double ph = (double)*lh * (double)band / (double)h;
+            const double kw = (double)ww / pw, kh = (double)wh / ph;
+            const double kfit = kw < kh ? kw : kh, kcov = kw < kh ? kh : kw;
+            s_at_mv_k = kcov <= kfit * 1.08 ? kcov : kfit;
+            s_at_mv_cx = ((double)l + (double)(r + 1)) * 0.5 / (double)w;
+            s_at_mv_cy = ((double)t + (double)(b + 1)) * 0.5 / (double)h;
+            s_at_mv_fit = 1;
+        } else if (band * 100 > h * 92) {
+            s_at_mv_fit = 0;                 /* a full-frame picture (the title menu): no zoom */
+        }
+    }
+    if (!s_at_mv_fit || s_at_mv_k <= 1.0) return;
+    const double nw = (double)*lw * s_at_mv_k, nh = (double)*lh * s_at_mv_k;
+    /* GL viewport y runs bottom-up; the frame's top row is at the top of the viewport */
+    *lx = (int)((double)ww * 0.5 - nw * s_at_mv_cx + 0.5);
+    *ly = (int)((double)wh * 0.5 - nh * (1.0 - s_at_mv_cy) + 0.5);
+    *lw = (int)(nw + 0.5); *lh = (int)(nh + 0.5);
+}]==])
+at_patch(_at_gl [==[        present_target_quad(src_tex, tw, th,
+                            src_x, disp_y, w, h, linear, lx, ly, lw, lh, 1, 1, src_scale);]==]
+  [==[        if (force_4_3)
+            at_ws_fill(src_tex, (float)src_x / tw, (float)disp_y / th,
+                       (float)(src_x + w) / tw, (float)(disp_y + h) / th, ww, wh, lx);
+        present_target_quad(src_tex, tw, th,
+                            src_x, disp_y, w, h, linear, lx, ly, lw, lh, 1, 1, src_scale);]==])
+at_patch(_at_gl [==[int gl_renderer_present_hold_last(void) {]==]
+  [==[static const char *AT_FILL_FS =
+    "#version 330\n"
+    "in vec2 v_uv; out vec4 frag;\n"
+    "uniform sampler2D u_tex; uniform int u_pass; uniform vec2 u_step; uniform float u_dim;\n"
+    "void main(){\n"
+    "  vec3 c = vec3(0.0);\n"
+    "  if (u_pass == 0) {\n"            /* shrink: 4x4 taps over one output texel */
+    "    for (int j = 0; j < 4; j++) for (int i = 0; i < 4; i++)\n"
+    "      c += texture(u_tex, v_uv + (vec2(i, j) - 1.5) * 0.25 * u_step).rgb;\n"
+    "    c /= 16.0;\n"
+    "  } else if (u_pass == 1) {\n"     /* one Gaussian direction */
+    "    float ws = 0.0;\n"
+    "    for (int k = -6; k <= 6; k++) { float w = exp(-float(k * k) / 12.5);\n"
+    "      c += w * texture(u_tex, v_uv + float(k) * u_step).rgb; ws += w; }\n"
+    "    c /= ws;\n"
+    "  } else {\n"
+    "    c = texture(u_tex, v_uv).rgb * u_dim;\n"
+    "  }\n"
+    "  frag = vec4(c, 1.0);\n"
+    "}\n";
+static GLuint s_at_fill_prog, s_at_fill_tex[2], s_at_fill_fbo[2];
+static GLint s_at_fill_uTex, s_at_fill_uPass, s_at_fill_uStep, s_at_fill_uDim, s_at_fill_uRect;
+static int s_at_fill_w, s_at_fill_h;
+static void *s_at_fill_ctx;
+static void at_fill_pass(int pass, GLuint src, GLuint dst_fbo, int vw, int vh,
+                         float u0, float v0, float u1, float v1, float sx, float sy) {
+    p_glBindFramebuffer(PSXGL_FRAMEBUFFER, dst_fbo);
+    glViewport(0, 0, vw, vh);
+    glBindTexture(GL_TEXTURE_2D, src);
+    p_glUniform1i(s_at_fill_uPass, pass);
+    p_glUniform2f(s_at_fill_uStep, sx, sy);
+    p_glUniform4f(s_at_fill_uRect, u0, v0, u1, v1);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+}
+/* The blurred backdrop behind a pillarboxed 4:3 frame. (u0,v0)-(u1,v1): the frame in tex, top
+ * row first, as present_target_quad samples it. Leaves GL state for the caller to set again. */
+static void at_ws_fill(GLuint tex, float u0, float v0, float u1, float v1, int ww, int wh, int lx) {
+    if (s_bezel_tex || lx <= 0 || ww <= 0 || wh <= 0 || !tex) return;
+    if (s_aspect_num * 3 <= s_aspect_den * 4) return;      /* the 4:3 setting keeps its bars */
+    if (s_at_fill_ctx != (void *)s_ctx) {                   /* names belong to one context */
+        s_at_fill_ctx = (void *)s_ctx;
+        s_at_fill_prog = build_program(PRESENT_VS, AT_FILL_FS);
+        s_at_fill_w = s_at_fill_h = 0;
+        s_at_fill_tex[0] = s_at_fill_tex[1] = 0;
+        if (s_at_fill_prog) {
+            s_at_fill_uTex = p_glGetUniformLocation(s_at_fill_prog, "u_tex");
+            s_at_fill_uPass = p_glGetUniformLocation(s_at_fill_prog, "u_pass");
+            s_at_fill_uStep = p_glGetUniformLocation(s_at_fill_prog, "u_step");
+            s_at_fill_uDim = p_glGetUniformLocation(s_at_fill_prog, "u_dim");
+            s_at_fill_uRect = p_glGetUniformLocation(s_at_fill_prog, "u_uv_rect");
+        }
+    }
+    if (!s_at_fill_prog) return;
+    const int bw = 128;
+    int bh = (int)((int64_t)bw * wh / ww); if (bh < 8) bh = 8; if (bh > 512) bh = 512;
+    if (bh != s_at_fill_h || !s_at_fill_tex[0]) {
+        if (!s_at_fill_tex[0]) {
+            glGenTextures(2, s_at_fill_tex);
+            p_glGenFramebuffers(2, s_at_fill_fbo);
+        }
+        for (int i = 0; i < 2; i++) {
+            p_glActiveTexture(PSXGL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, s_at_fill_tex[i]);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, bw, bh, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+            p_glBindFramebuffer(PSXGL_FRAMEBUFFER, s_at_fill_fbo[i]);
+            p_glFramebufferTexture2D(PSXGL_FRAMEBUFFER, PSXGL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                                     s_at_fill_tex[i], 0);
+            if (p_glCheckFramebufferStatus(PSXGL_FRAMEBUFFER) != PSXGL_FRAMEBUFFER_COMPLETE) {
+                p_glBindFramebuffer(PSXGL_FRAMEBUFFER, 0);
+                s_at_fill_prog = 0;
+                return;
+            }
+        }
+        s_at_fill_w = bw; s_at_fill_h = bh;
+    }
+    /* The frame scaled to the window's width covers it; keep the middle rows that show. */
+    const float show = (float)wh / ((float)ww * 0.75f);
+    const float fv = show < 1.f ? show : 1.f;
+    const float vm = 0.5f * (v0 + v1), vh2 = 0.5f * (v1 - v0) * fv;
+    const float sv0 = vm - vh2, sv1 = vm + vh2;
+    GLint mn = 0, mg = 0;
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_BLEND);
+    p_glActiveTexture(PSXGL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, &mn);
+    glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, &mg);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    p_glUseProgram(s_at_fill_prog);
+    p_glUniform1i(s_at_fill_uTex, 0);
+    p_glUniform1f(s_at_fill_uDim, 0.55f);
+    p_glBindVertexArray(s_present_vao);
+    /* Shrink: the bottom row of the small image is the frame's bottom (GL order). */
+    at_fill_pass(0, tex, s_at_fill_fbo[0], bw, bh, u0, sv0, u1, sv1,
+                 (u1 - u0) / (float)bw, (sv1 - sv0) / (float)bh);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, mn);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, mg);
+    at_fill_pass(1, s_at_fill_tex[0], s_at_fill_fbo[1], bw, bh, 0.f, 1.f, 1.f, 0.f,
+                 1.f / (float)bw, 0.f);
+    at_fill_pass(1, s_at_fill_tex[1], s_at_fill_fbo[0], bw, bh, 0.f, 1.f, 1.f, 0.f,
+                 0.f, 1.f / (float)bh);
+    at_fill_pass(2, s_at_fill_tex[0], 0, ww, wh, 0.f, 1.f, 1.f, 0.f, 0.f, 0.f);
+    p_glBindVertexArray(0);
+    p_glUseProgram(0);
+}
+
+int gl_renderer_present_hold_last(void) {]==])
+# Letterboxed movies are zoomed to fill the wide window (at_movie_fit), when the frame is
+# pinned 4:3 and not column-cropped.
+at_patch(_at_gl [==[    if (crop) {
+        uv_x1 = (float)content_w / (float)src_w;
+        lw = (lw * content_w) / src_w;
+        if (lw < 1) lw = 1;
+    }]==]
+  [==[    if (crop) {
+        uv_x1 = (float)content_w / (float)src_w;
+        lw = (lw * content_w) / src_w;
+        if (lw < 1) lw = 1;
+    }
+    if (force_4_3 && at_movie_zoom && !crop && lx > 0)
+        at_movie_fit(pixels, src_w, src_h, ww, wh, &lx, &ly, &lw, &lh);]==])
+# The title menu is a 24-bit video (the CPU present): in the front end (at_menu_fill) it gets the
+# same fill when its picture reaches the top and bottom of the frame (at_frame_full: rows 4 and h-5
+# not mostly black). Letterboxed movies (the intro logos) and story movies inside levels keep black
+# bars: blurred panels beside a black-banded movie look boxed in.
+at_patch(_at_gl [==[    upload_present_tex(pixels, src_w, src_h, filt_mode >= 0 ? 1 : 0);
+    p_glUseProgram(s_present_prog); p_glUniform1i(s_present_uTex, 0);]==]
+  [==[    upload_present_tex(pixels, src_w, src_h, filt_mode >= 0 ? 1 : 0);
+    if (force_4_3 && at_menu_fill && at_frame_full(pixels, src_w, src_h)) {
+        at_ws_fill(s_present_tex, 0.f, 0.f, uv_x1, 1.f, ww, wh, lx);
+        glViewport(lx, ly, lw, lh);
+        p_glActiveTexture(PSXGL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, s_present_tex);
+    }
+    p_glUseProgram(s_present_prog); p_glUniform1i(s_present_uTex, 0);]==])
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/atlantis_gpu_gl_renderer.c" "${_at_gl}")
+target_sources(at-game PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/atlantis_gpu_gl_renderer.c")
+set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/atlantis_gpu_gl_renderer.c" PROPERTIES
+  INCLUDE_DIRECTORIES "${PSXRECOMP_ROOT}/runtime/src")
+# SPU DMA timing (dma.c copy). The stage intros upload sound data to the SPU about once a second and wait
+# for the transfer (SpuIsTransferCompleted: TestEvent on HwSPU / EvSpCOMP, 0x8007C890). The runtime finishes
+# a channel-4 transfer 48 cycles a word later, like the hardware: 3-5 VBlanks for these uploads, so the
+# intro fly-outs hitch. atlantis_spu_dma_cycles_per_word (atlantis_pc.c) sets the cost.
+get_target_property(_at_srcs at-game SOURCES)
+list(FILTER _at_srcs EXCLUDE REGEX "[/\\]runtime[/\\]src[/\\]dma[.]c$")
+set_property(TARGET at-game PROPERTY SOURCES "${_at_srcs}")
+file(READ "${PSXRECOMP_ROOT}/runtime/src/dma.c" _at_dma)
+at_patch(_at_dma [==[#define DMA_SPU_CYCLES_PER_WORD      48u]==]
+[==[unsigned atlantis_spu_dma_cycles_per_word(void);
+#define DMA_SPU_CYCLES_PER_WORD      (atlantis_spu_dma_cycles_per_word())]==])
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/atlantis_dma.c" "${_at_dma}")
+target_sources(at-game PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/atlantis_dma.c")
+set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/atlantis_dma.c" PROPERTIES
+  INCLUDE_DIRECTORIES "${PSXRECOMP_ROOT}/runtime/src")
+target_link_options(at-game PRIVATE "-Wl,--wrap=gr_wide_clear" "-Wl,--wrap=func_80045044" "-Wl,--wrap=func_8004629C" "-Wl,--wrap=func_80045FB0" "-Wl,--wrap=func_8005B5D0" "-Wl,--wrap=func_8005B430" "-Wl,--wrap=gr_draw_textured_rect" "-Wl,--wrap=func_80051C04" "-Wl,--wrap=sio_set_pad_state_slot" "-Wl,--wrap=host_osd_image" "-Wl,--wrap=host_osd_needs_present")

@@ -1,0 +1,4 @@
+[widescreen.cull]
+auto_screen_x=true
+# 3D renderers: "all corners left of 0 / right of 511" rejects (outcodes from SXY bits 0x81008200)
+branch_keep_sites=["0x8004F250","0x8004F25C","0x800460D8","0x800460E0","0x800464A4","0x800464B0","0x8004719C","0x800471A8","0x800474D8","0x800474E4","0x80047B50","0x80047B5C","0x80047CC8","0x80047CD4","0x80048204","0x80048210","0x80048354","0x8004835C"]

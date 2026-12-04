@@ -1,0 +1,52 @@
+# Never commit game data or anything built from it.
+*.bin
+*.cue
+*.iso
+*.img
+*.ccd
+*.sub
+*.chd
+*.pbp
+*.mcd
+*.mcr
+*.mcs
+*.srm
+*.pst
+*.str
+*.xa
+*.vag
+*.tim
+SCES_*
+SCPH*
+openbios*
+
+# Build output and local data
+*.exe
+*.o
+*.obj
+*.a
+*.lib
+*.dll
+*.pdb
+build/
+build-temp/
+compile/
+inputs/
+runtime/
+runtime-*/
+runtime-build/
+runtime-project/
+toolkits/
+downloads/
+saves/
+__pycache__/
+*.pyc
+
+# Settings and logs from a local install
+*.ini
+*.log
+*.toml
+*.zip
+
+# The recipe's own TOML is part of the project
+!recipe/*.toml

@@ -1,0 +1,27 @@
+{
+    "format": 1,
+    "game": "project-kida",
+    "source": "events",
+    "console": "ps1",
+    "versions": ">=0.9.0",
+    "achievements": [
+        {"id": 1, "title": "Whitmore's Training", "description": "Finish Whitmore's Mansion: every one of his tasks.", "points": 5, "type": "progression", "event": "mansion"},
+        {"id": 2, "title": "Abandon Ship", "description": "Escape the Ulysses.", "points": 10, "type": "progression", "event": "ulysses"},
+        {"id": 3, "title": "The Leviathan", "description": "Survive the Leviathan Attack.", "points": 10, "type": "progression", "event": "leviathan"},
+        {"id": 4, "title": "Safe Harbour", "description": "Get through the Cove.", "points": 10, "type": "progression", "event": "cove"},
+        {"id": 5, "title": "Trial by Ice", "description": "Pass the Ice Trial.", "points": 10, "type": "progression", "event": "ice"},
+        {"id": 6, "title": "Trial by Fire", "description": "Pass the Fire Trial.", "points": 10, "type": "progression", "event": "fire"},
+        {"id": 7, "title": "Full Throttle", "description": "Finish the Truck Escape.", "points": 10, "type": "progression", "event": "truck"},
+        {"id": 8, "title": "The Outer City", "description": "Find your way through Outer Atlantis.", "points": 10, "type": "progression", "event": "outer"},
+        {"id": 9, "title": "Heart of the City", "description": "Find your way through Inner Atlantis.", "points": 10, "type": "progression", "event": "inner"},
+        {"id": 10, "title": "Hold Your Breath", "description": "Finish the Secret Swim.", "points": 10, "type": "progression", "event": "swim"},
+        {"id": 11, "title": "Betrayed", "description": "Get through Treachery.", "points": 10, "type": "progression", "event": "treachery"},
+        {"id": 12, "title": "Take to the Skies", "description": "Finish the Aktirak Flight.", "points": 10, "type": "progression", "event": "aktirak"},
+        {"id": 13, "title": "The Lost Empire", "description": "Save Kida and finish the story.", "points": 50, "type": "win", "event": "save_kida"},
+        {"id": 14, "title": "A Green Crystal", "description": "Find a level's hidden green crystal.", "points": 5, "event": "green_1"},
+        {"id": 15, "title": "Crystal Seeker", "description": "Find the green crystals of 7 levels.", "points": 25, "event": "green_7"},
+        {"id": 16, "title": "Keeper of the Crystals", "description": "Find all 13 green crystals: the Model Viewer opens in Special Features.", "points": 50, "event": "green_all"},
+        {"id": 17, "title": "One More Life", "description": "Find a hidden extra life.", "points": 5, "event": "extra_life"},
+        {"id": 18, "title": "Crystal Charged", "description": "Combine a weapon with a crystal: Milo's boomerang or Kida's staff.", "points": 5, "event": "charged"}
+    ]
+}
