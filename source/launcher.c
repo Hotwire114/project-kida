@@ -35,7 +35,7 @@
 #include "zip_extract.h"
 #include "report_zip.h"
 
-#define AT_VERSION "0.9.0"
+#define AT_VERSION "0.9.1"
 #define APP_TITLE L"Project Kida \u2014 Atlantis native recomp"
 #define EXE_NAME "SCES_035.33"
 #define EXE_NAME_W L"SCES_035.33"
@@ -625,6 +625,10 @@ static int write_game_config(wchar_t *out) {
     fprintf(f, "\n[video]\nrenderer=\"opengl\"\nwindow_width=1280\ninternal_resolution=\"%s\"\ndynamic_resolution=false\ntexture_filtering=\"%s\"\nantialiasing_mode=\"%s\"\nvsync=\"%s\"\ngeometry_correction=%s\nperspective_texturing=%s\n",
             res_values[opt_res], filter_values[opt_filter], aa_values[opt_aa], opt_vsync ? "on" : "off",
             opt_pgxp ? "true" : "false", opt_pgxp ? "true" : "false");
+    /* Player 1 is the first controller connected, now or later (the runtime opens one when it is
+     * plugged in), and the keyboard always plays alongside it. Without this the player build's
+     * default is the keyboard alone and no controller is ever opened. */
+    fputs("[controller]\np1_device=\"gamepad\"\n", f);
     fputs("[widescreen]\nauto_ui_squash=true\nhud_sprt_squash=true\ngte_game_mode=true\n", f);
     join(cull, appdir, L"recipe\\widescreen-cull.toml");
     FILE *c = _wfopen(cull, L"rb");

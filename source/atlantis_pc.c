@@ -462,6 +462,7 @@ void __wrap_func_8007020C(CPUState *cpu) {
  * (3.2 s -> 2.6 s for a level). */
 extern int g_turbo_loads_enabled;
 int fntrace_is_game_started(void);
+#include "mdec.h"    /* mdec_recently_active */
 #include "cdrom.h"   /* cdrom_load_in_progress, cdrom_xa_stream_active, cdrom_debug_snapshot */
 static int at_fast = -1;
 int at_fast_loading_on(void) {
@@ -495,9 +496,13 @@ void __wrap_psx_guest_cycle_scale_vblank(void) {
     at_prompts_vblank();
     at_ach_vblank();
     const int loading = at_loading_turbo();
+    /* Not while a movie plays (a colour MDEC decode in the last half second): the player decodes as fast
+     * as it is let and paces itself, so the boost only cost host time, and the game fell to ~44 VBlanks a
+     * second (the opening film at 11 frames a second in uneven steps instead of a steady 15). */
+    const int movie = mdec_recently_active(30);
     /* Not before the game's own code runs: the BIOS boot (logo, reading SYSTEM.CNF) waits on disc
      * timing by spinning, and with the boost it never got past its first disc read (black screen). */
-    if (g_psx_ram) psx_guest_cycle_scale_gate_open(fntrace_is_game_started() && at_cpu_boost() && !loading);
+    if (g_psx_ram) psx_guest_cycle_scale_gate_open(fntrace_is_game_started() && at_cpu_boost() && !loading && !movie);
     __real_psx_guest_cycle_scale_vblank();
 }
 
