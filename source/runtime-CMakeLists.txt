@@ -380,6 +380,7 @@ static void glb_wide_clear_margins(int base_x, int y, int h, uint16_t color, int
 # loading cards) always; the 4:3 setting keeps its bars.
 at_patch(_at_gl [==[static void present_bezel(int ww, int wh, int lx, int ly, int lw, int lh);]==]
   [==[static void present_bezel(int ww, int wh, int lx, int ly, int lw, int lh);
+#include <time.h>
 static void at_ws_fill(GLuint tex, float u0, float v0, float u1, float v1, int ww, int wh, int lx);
 int at_menu_fill;   /* atlantis_pc.c: 1 in the front end, where the title menu is a video */
 /* A frame (ARGB) whose picture reaches its top and bottom edges: at least a quarter of rows 4
@@ -422,6 +423,17 @@ static uint64_t s_at_mv_ms;
 static void at_movie_fit(const uint32_t *px, int w, int h, int ww, int wh,
                          int *lx, int *ly, int *lw, int *lh) {
     const uint64_t now = (uint64_t)SDL_GetTicks();
+    {   /* dev: ATLANTIS_PRESENTLOG = time of each movie present and a checksum of its middle row */
+        static FILE *pl; static int pl_init;
+        if (!pl_init) { const char *e = getenv("ATLANTIS_PRESENTLOG"); if (e) pl = fopen(e, "w"); pl_init = 1; }
+        if (pl && px && w > 0 && h > 0) {
+            uint32_t sum = 0; const uint32_t *row = px + (size_t)(h / 2) * (size_t)w;
+            for (int x = 0; x < w; x++) sum = sum * 31u + row[x];
+            extern uint8_t *g_psx_ram; uint32_t vb = 0; if (g_psx_ram) memcpy(&vb, g_psx_ram + 0x92054u, 4);
+            struct timespec ts; timespec_get(&ts, TIME_UTC);
+            fprintf(pl, "%.3f %08X %u\n", ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6, sum, vb);
+        }
+    }
     if (now - s_at_mv_ms > 500) { s_at_mv_n = 0; s_at_mv_head = 0; s_at_mv_fit = 0; }
     s_at_mv_ms = now;
     if (!px || w < 8 || h < 16 || *lw < 1 || *lh < 1) return;
@@ -644,4 +656,4 @@ file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/atlantis_dma.c" "${_at_dma}")
 target_sources(at-game PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/atlantis_dma.c")
 set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/atlantis_dma.c" PROPERTIES
   INCLUDE_DIRECTORIES "${PSXRECOMP_ROOT}/runtime/src")
-target_link_options(at-game PRIVATE "-Wl,--wrap=gr_wide_clear" "-Wl,--wrap=func_80045044" "-Wl,--wrap=func_8004629C" "-Wl,--wrap=func_80045FB0" "-Wl,--wrap=func_8005B5D0" "-Wl,--wrap=func_8005B430" "-Wl,--wrap=gr_draw_textured_rect" "-Wl,--wrap=func_80051C04" "-Wl,--wrap=sio_set_pad_state_slot" "-Wl,--wrap=host_osd_image" "-Wl,--wrap=host_osd_needs_present")
+target_link_options(at-game PRIVATE "-Wl,--wrap=gr_wide_clear" "-Wl,--wrap=func_80045044" "-Wl,--wrap=func_8004629C" "-Wl,--wrap=func_80045FB0" "-Wl,--wrap=func_8005B5D0" "-Wl,--wrap=func_8005B430" "-Wl,--wrap=gr_draw_textured_rect" "-Wl,--wrap=func_80051C04" "-Wl,--wrap=sio_set_pad_state_slot" "-Wl,--wrap=gl_renderer_present" "-Wl,--wrap=host_osd_image" "-Wl,--wrap=host_osd_needs_present")

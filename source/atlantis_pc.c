@@ -13,6 +13,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <math.h>
+#include <time.h>
 #include "cpu_state.h"
 #include "gpu.h"
 
@@ -482,6 +483,49 @@ static int at_loading_turbo(void) {   /* once a VBlank: 1 while turbo may be run
     return g_turbo_loads_enabled && cdrom_load_in_progress();
 }
 
+/* 9. Even movie pacing. The movie player decodes a frame as soon as its data is in from the disc and
+ * shows it at once (GP1(05h), double-buffered). Video and XA audio sectors are interleaved, so the data
+ * of every fourth frame of the 15 fps films is complete a VBlank early: frames stayed on screen
+ * 4, 4, 4, 3, 5 VBlanks, a hitch every quarter second (on the PlayStation the decode itself took long
+ * enough to hide it). The game cannot simply flip later: it decodes the next frame bit by bit into the
+ * buffer it believes is hidden. So the 24-bit present (the movies' path) keeps a copy of the picture it
+ * last showed, and when the display start changes one present before the movie's usual step, it shows
+ * that copy once more; the new picture follows at the next present, on the beat.
+ * ATLANTIS_MOVIE_PACE=0 turns it off. */
+void __real_gl_renderer_present(const uint32_t *pixels, int src_w, int src_h, int linear, int force_4_3, int content_w);
+void __wrap_gl_renderer_present(const uint32_t *pixels, int src_w, int src_h, int linear, int force_4_3, int content_w) {
+    static int on = -1, n_hist, held;
+    static uint32_t *copy; static size_t copy_cap; static int copy_w, copy_h;
+    static uint32_t disp, since, hist[8];
+    if (on < 0) { const char *e = getenv("ATLANTIS_MOVIE_PACE"); on = !(e && !strcmp(e, "0")); }
+    GpuDisplayInfo di; gpu_get_display_info(&di);
+    const uint32_t cur = di.display_x | (di.display_y << 10);
+    const size_t n = (src_w > 0 && src_h > 0) ? (size_t)src_w * (size_t)src_h : 0;
+    if (!on || !pixels || !n || !di.depth24 || !mdec_recently_active(30)) {
+        n_hist = 0; held = 0; disp = cur; since = 0; copy_w = 0;
+        __real_gl_renderer_present(pixels, src_w, src_h, linear, force_4_3, content_w);
+        return;
+    }
+    since++;
+    if (cur != disp && !held && copy_w == src_w && copy_h == src_h) {
+        uint32_t step = 0;   /* the usual step: the most common of the last 8 */
+        for (int i = 0, best = 0; i < 8 && i < n_hist; i++) {
+            int c = 0; for (int j = 0; j < 8 && j < n_hist; j++) c += hist[j] == hist[i];
+            if (c > best) { best = c; step = hist[i]; }
+        }
+        if (n_hist >= 4 && step >= 3 && step <= 8 && since + 1 == step) {
+            held = 1;   /* early: the last picture once more */
+            __real_gl_renderer_present(copy, src_w, src_h, linear, force_4_3, content_w);
+            return;
+        }
+    }
+    if (cur != disp) { hist[n_hist & 7] = since; n_hist++; since = 0; disp = cur; }
+    held = 0;
+    if (copy_cap < n) { free(copy); copy = (uint32_t *)malloc(n * 4); copy_cap = copy ? n : 0; }
+    if (copy) { memcpy(copy, pixels, n * 4); copy_w = src_w; copy_h = src_h; }
+    __real_gl_renderer_present(pixels, src_w, src_h, linear, force_4_3, content_w);
+}
+
 void __real_psx_guest_cycle_scale_vblank(void);
 static void at_apply_aspect(void);
 static void at_frozen_vblank(void);
@@ -500,6 +544,16 @@ void __wrap_psx_guest_cycle_scale_vblank(void) {
      * as it is let and paces itself, so the boost only cost host time, and the game fell to ~44 VBlanks a
      * second (the opening film at 11 frames a second in uneven steps instead of a steady 15). */
     const int movie = mdec_recently_active(30);
+    if (movie && g_psx_ram) {   /* dev: ATLANTIS_MOVIELOG = per-VBlank movie timeline */
+        static FILE *ml; static int init;
+        if (!init) { const char *e = getenv("ATLANTIS_MOVIELOG"); if (e) ml = fopen(e, "w"); init = 1; }
+        if (ml) {
+            struct timespec ts; timespec_get(&ts, TIME_UTC);
+            GpuDisplayInfo di; gpu_get_display_info(&di);
+            fprintf(ml, "%u %u %u %.3f %llu %u %u\n", at_r32(0x80092054u), at_r32(0x80096678u), mdec_get_decode_count(),
+                    ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6, (unsigned long long)psx_cycle_count, di.display_x, di.display_y);
+        }
+    }
     /* Not before the game's own code runs: the BIOS boot (logo, reading SYSTEM.CNF) waits on disc
      * timing by spinning, and with the boost it never got past its first disc read (black screen). */
     if (g_psx_ram) psx_guest_cycle_scale_gate_open(fntrace_is_game_started() && at_cpu_boost() && !loading && !movie);

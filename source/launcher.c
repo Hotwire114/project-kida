@@ -35,7 +35,7 @@
 #include "zip_extract.h"
 #include "report_zip.h"
 
-#define AT_VERSION "0.9.1"
+#define AT_VERSION "0.9.2"
 #define APP_TITLE L"Project Kida \u2014 Atlantis native recomp"
 #define EXE_NAME "SCES_035.33"
 #define EXE_NAME_W L"SCES_035.33"
