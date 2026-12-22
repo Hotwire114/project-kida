@@ -8,6 +8,13 @@ set(PSX_REWIND OFF CACHE BOOL "" FORCE)
 set(PSX_OPENXR OFF CACHE BOOL "" FORCE)
 set(PSX_EXECUTION_PROFILE REFERENCE CACHE STRING "" FORCE)
 set(PSX_DEBUG_TOOLS ON CACHE BOOL "" FORCE)
+# Link-time optimisation: the cycle, interrupt and device bookkeeping is many tiny functions in separate files,
+# called for every few guest instructions; merged across files the game needs about a tenth less CPU.
+option(AT_LTO "Atlantis: ThinLTO" ON)
+if(AT_LTO AND CMAKE_C_COMPILER_ID MATCHES "Clang")
+  add_compile_options(-flto=thin)
+  add_link_options(-flto=thin)
+endif()
 file(TO_CMAKE_PATH "${PSXRECOMP_ROOT}" PSXRECOMP_ROOT)
 file(TO_CMAKE_PATH "${AT_PRIVATE_ROOT}" AT_PRIVATE_ROOT)
 include("${PSXRECOMP_ROOT}/runtime/runtime.cmake")
@@ -31,23 +38,70 @@ endif()
 target_sources(at-game PRIVATE atlantis_pc.c at_window.cpp at_prompts.c at_pcmenu.c at_achievements.c)
 target_link_libraries(at-game PRIVATE gdi32)
 target_include_directories(at-game PRIVATE "${PSXRECOMP_ROOT}/runtime/include")
+# main.cpp copy (both builds). Dynamic resolution never draws above the chosen resolution: the GL
+# surfaces are made at the display's scale (so the in-game menu can raise the resolution live), and
+# the controller took that as its ceiling, so with dynamic resolution on a 720p choice ran at 5x.
+# The cap starts at the chosen scale; at_dynres_choose (the in-game menu) moves it and steps there.
+function(at_patch_main var anchor replacement)
+  string(FIND "${${var}}" "${anchor}" _at)
+  if(_at LESS 0)
+    message(FATAL_ERROR "Atlantis: runtime main.cpp changed (patch anchor missing): ${anchor}")
+  endif()
+  string(REPLACE "${anchor}" "${replacement}" _out "${${var}}")
+  set(${var} "${_out}" PARENT_SCOPE)
+endfunction()
+get_target_property(_at_srcs at-game SOURCES)
+list(FILTER _at_srcs EXCLUDE REGEX "[/\]runtime[/\]src[/\]main[.]cpp$")
+set_property(TARGET at-game PROPERTY SOURCES "${_at_srcs}")
+file(READ "${PSXRECOMP_ROOT}/runtime/src/main.cpp" _at_main)
+at_patch_main(_at_main [==[static void dynres_setup(void) {
+]==] [==[static int g_at_dynres_cap = 0;   /* Atlantis: the chosen scale, dynamic resolution's ceiling */
+static void dynres_setup(void) {
+]==])
+at_patch_main(_at_main [==[    g_dynres = DynresHost{};
+    const int ceiling = g_gl_active ? gl_renderer_dynamic_resolution_ceiling() : 0;
+]==] [==[    g_dynres = DynresHost{};
+    int ceiling = g_gl_active ? gl_renderer_dynamic_resolution_ceiling() : 0;
+    if (g_at_dynres_cap <= 0) g_at_dynres_cap = g_video_requested_scale;
+    if (g_at_dynres_cap > 0 && g_at_dynres_cap < ceiling) ceiling = g_at_dynres_cap;
+]==])
+at_patch_main(_at_main [==[            if (ceil_s >= 2 && !g_dynres.active)
+]==] [==[            if (ceil_s >= 2)   /* Atlantis: start at the chosen scale with dynamic resolution on too */
+]==])
+at_patch_main(_at_main [==[extern "C" int psx_dynres_force(int scale) {
+]==] [==[extern "C" int at_dynres_cap(void) { return g_at_dynres_cap; }
+/* The in-game menu's resolution: live up to the surfaces' scale (past it, from the next start). Returns
+ * the scale drawn now, or -1 when the scale is fixed (the caller then asks the renderer). */
+extern "C" int at_dynres_choose(int scale) {
+    GlDynresStats st;
+    gl_renderer_dynres_stats(&st);
+    if (st.ceiling < 2) return -1;
+    if (scale > st.ceiling) scale = st.ceiling;
+    if (scale < 1) scale = 1;
+    g_at_dynres_cap = scale;
+    if (dynres_requested()) dynres_setup();
+    (void)gl_renderer_step_internal_scale_now(scale);
+    return scale;
+}
+extern "C" int psx_dynres_force(int scale) {
+]==])
 # Player builds (AT_DEV_BUILD off, the default; private/dev.sh turns it on): no localhost debug
 # port (debug_server_init skips its socket, listener and I/O thread; the rest of it still runs)
 # and the runtime's live rendering A/B keys 0-9 are not read (they changed the render scale,
 # filters and more: nothing a player wants).
+if(AT_DEV_BUILD)
+  target_compile_definitions(at-game PRIVATE AT_DEV_BUILD=1)
+endif()
 if(NOT AT_DEV_BUILD)
   get_target_property(_at_srcs at-game SOURCES)
-  list(FILTER _at_srcs EXCLUDE REGEX "[/\]runtime[/\]src[/\]main[.]cpp$")
   list(FILTER _at_srcs EXCLUDE REGEX "[/\]runtime[/\]src[/\]debug_server[.]c$")
   set_property(TARGET at-game PROPERTY SOURCES "${_at_srcs}")
-  file(READ "${PSXRECOMP_ROOT}/runtime/src/main.cpp" _at_main)
   set(_at_keys "debug_toggles_on() && debug_toggle_key((int)key, nullptr, 0))")
   string(FIND "${_at_main}" "${_at_keys}" _at)
   if(_at LESS 0)
     message(FATAL_ERROR "Atlantis: runtime main.cpp changed (debug toggle keys)")
   endif()
   string(REPLACE "${_at_keys}" "0 && debug_toggle_key((int)key, nullptr, 0))" _at_main "${_at_main}")
-  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/atlantis_main.cpp" "${_at_main}")
   file(READ "${PSXRECOMP_ROOT}/runtime/src/debug_server.c" _at_dbg)
   set(_at_listen "    s_listen = socket(AF_INET, SOCK_STREAM, 0);")
   string(FIND "${_at_dbg}" "${_at_listen}" _at)
@@ -66,11 +120,46 @@ if(NOT AT_DEV_BUILD)
   string(SUBSTRING "${_at_dbg}" ${_at_end} -1 _at_tail)
   set(_at_dbg "${_at_head}    fprintf(stdout, \"psxrecomp: debug server off in this release\\n\");\n${_at_tail}")
   file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/atlantis_debug_server.c" "${_at_dbg}")
-  target_sources(at-game PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/atlantis_main.cpp" "${CMAKE_CURRENT_BINARY_DIR}/atlantis_debug_server.c")
-  set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/atlantis_main.cpp" "${CMAKE_CURRENT_BINARY_DIR}/atlantis_debug_server.c" PROPERTIES
+  target_sources(at-game PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/atlantis_debug_server.c")
+  set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/atlantis_debug_server.c" PROPERTIES
     INCLUDE_DIRECTORIES "${PSXRECOMP_ROOT}/runtime/src")
   message(STATUS "Atlantis: player build (no debug port, no A/B keys)")
 endif()
+# Sound while the game runs slow (atlantis_pc.c, at_sound_stretch). Once the buffer has run dry it refills a
+# little before it plays again, instead of playing each scrap as it comes.
+at_patch_main(_at_main [==[static void sdl_drc_callback(void* /*user*/, Uint8* stream, int len) {
+]==] [==[extern "C" int at_sound_old(void);
+static bool g_at_sound_dry = false;   /* ran out: refilling */
+extern "C" int at_sound_stretch(const int16_t *in, int n, double fill_ms, double target_ms, int playing, int16_t *out);
+static void sdl_drc_callback(void* /*user*/, Uint8* stream, int len) {
+    if (s_drc_ready && !at_sound_old()) {
+        static bool &dry = g_at_sound_dry;
+        const double fill = rab_fill_ms(&s_drc);
+        if (s_drc.primed && fill < 1.0) { dry = true; s_drc.primed = 0; }
+        else if (dry && fill >= 60.0) { dry = false; s_drc.primed = 1; }
+    }
+]==])
+at_patch_main(_at_main [==[        rab_push(&s_drc, sdl_audio_buf, frames);
+        psx_sdl_audio_unlock(sdl_audio_device);
+    }
+}]==] [==[        const double at_fill = rab_fill_ms(&s_drc);
+        const int at_playing = s_drc.primed || g_at_sound_dry;
+        const int16_t *at_from = sdl_audio_buf;
+        if (!at_sound_old()) {
+            psx_sdl_audio_unlock(sdl_audio_device);
+            static int16_t at_out[(4096 + 2048) * 2];
+            frames = at_sound_stretch(sdl_audio_buf, frames, at_fill, s_drc.cfg.target_ms, at_playing, at_out);
+            at_from = at_out;
+            psx_sdl_audio_lock(sdl_audio_device);
+        }
+        rab_push(&s_drc, at_from, frames);
+        psx_sdl_audio_unlock(sdl_audio_device);
+    }
+}]==])
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/atlantis_main.cpp" "${_at_main}")
+target_sources(at-game PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/atlantis_main.cpp")
+set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/atlantis_main.cpp" PROPERTIES
+  INCLUDE_DIRECTORIES "${PSXRECOMP_ROOT}/runtime/src")
 # Generated game and overlay code without the per-block debug hooks (call logging, cycle
 # observers, write traces): the player build's main CPU saving. No struct layout depends on
 # PSX_NO_DEBUG_TOOLS, so these objects link with the debug-tools runtime as before. AT_DEBUG_TOOLS
@@ -116,7 +205,7 @@ if(_at_render_n EQUAL 0)
 endif()
 message(STATUS "Atlantis: precise 3D vertices from ${_at_render_n} generated file(s)")
 set_source_files_properties(${_at_render_files} PROPERTIES COMPILE_DEFINITIONS "${_at_nodbg};PSX_PGXP=1")
-target_link_options(at-game PRIVATE "-Wl,--wrap=psx_video_timing_set_pal" "-Wl,--wrap=func_80070094" "-Wl,--wrap=func_8003EEB4" "-Wl,--wrap=func_8003E8F8" "-Wl,--wrap=func_80054FF4" "-Wl,--wrap=func_8003A220" "-Wl,--wrap=func_800691D8" "-Wl,--wrap=func_80039D74" "-Wl,--wrap=func_80039DD4" "-Wl,--wrap=func_8003F240" "-Wl,--wrap=func_800244D4" "-Wl,--wrap=func_8007020C" "-Wl,--wrap=psx_guest_cycle_scale_vblank" "-Wl,--wrap=func_800541C8" "-Wl,--wrap=func_80012224" "-Wl,--wrap=func_8005C828" "-Wl,--wrap=func_80063DC8")
+target_link_options(at-game PRIVATE "-Wl,--wrap=psx_video_timing_set_pal" "-Wl,--wrap=psx_idle_note_check" "-Wl,--wrap=func_80070094" "-Wl,--wrap=func_8003EEB4" "-Wl,--wrap=func_8003E8F8" "-Wl,--wrap=func_80054FF4" "-Wl,--wrap=func_8003A220" "-Wl,--wrap=func_800691D8" "-Wl,--wrap=func_80039D74" "-Wl,--wrap=func_80039DD4" "-Wl,--wrap=func_8003F240" "-Wl,--wrap=func_800244D4" "-Wl,--wrap=func_8007020C" "-Wl,--wrap=psx_guest_cycle_scale_vblank" "-Wl,--wrap=func_800541C8" "-Wl,--wrap=func_80012224" "-Wl,--wrap=func_8005C828" "-Wl,--wrap=func_8004F320" "-Wl,--wrap=psx_pgxp_store" "-Wl,--wrap=psx_pgxp_cop2" "-Wl,--wrap=func_80063DC8")
 # Widescreen pause and backpack (gpu_gl_renderer.c copy). Those screens redraw the frozen game
 # picture from a 512-wide copy in RAM, so the native-wide side bands came out black. Two more
 # modes of the margin-clear op (gr_wide_clear_margins, sides bits): 0x10 makes a
@@ -279,6 +368,7 @@ static void at_wide_freeze(int base_x, int y, int h, uint16_t color, int sides) 
 }
 /* Op 0x40: a PC button prompt (at_prompts.c) in place of the font's two icon cells: atlas cell
  * `color` (6 a row, 128x64 each) drawn over the VRAM rect (x, y, sides >> 8, h) of the hi-res surface,
+ * (cell 255: the aiming crosshair, drawn by the shader itself, half transparent like the game's)
  * in draw order, modulated like the sprite it replaces (tint 0x80 = as drawn); the mask bit (alpha) is left as it was. */
 extern const unsigned char *volatile at_glyph_atlas;
 extern volatile int at_glyph_atlas_ver;
@@ -298,13 +388,22 @@ static const char *AT_GLY_FS =
     "uniform vec4 u_mod;\n"
     "void main(){\n"
     "  vec2 t = (gl_FragCoord.xy - u_org) / u_size;\n"
+    "  if (u_cell.z < 0.0) {\n"   /* the aiming crosshair: a round ring and four ticks, sharp at any scale */
+    "    vec2 p = abs(t - 0.5) * vec2(25.333, 21.0);\n"   /* in rows; a PS1 pixel is 2/3 as wide as high */
+    "    float aa = max(21.0 / u_size.y, 0.05);\n"
+    "    float d = abs(length(p) - 7.6) - 0.62;\n"
+    "    d = min(d, max(p.y - 0.40, max(7.6 - p.x, p.x - 12.2)));\n"
+    "    d = min(d, max(p.x - 0.40, max(7.6 - p.y, p.y - 10.2)));\n"
+    "    o = vec4(min(u_mod.rgb * vec3(0.65, 0.70, 0.97), 1.0), 0.5 * clamp(0.5 - d / aa, 0.0, 1.0));\n"
+    "    return;\n"
+    "  }\n"
     "  vec4 c = texture(u_tex, u_cell.xy + clamp(t, 0.0, 1.0) * u_cell.zw);\n"
     "  o = vec4(min(c.rgb * u_mod.rgb, 1.0), c.a);\n"
     "}\n";
 static void at_glyph_draw(int x, int y, int w, int h, int cell) {
     const unsigned char *px = at_glyph_atlas;
     if (s_hiw || !s_hr_fbo) { at_glyph_unavailable = 1; return; }   /* at_prompts.c goes back to the game's icons */
-    if (!px || w <= 0 || h <= 0) return;
+    if ((!px && cell != 255) || w <= 0 || h <= 0) return;
     flush_flat_batch();
     flush_tex_batch();
     flush_cpu_upload();
@@ -330,7 +429,7 @@ static void at_glyph_draw(int x, int y, int w, int h, int cell) {
     if (!at_gly_tex) glGenTextures(1, &at_gly_tex);
     glBindTexture(GL_TEXTURE_2D, at_gly_tex);
     const int ver = at_glyph_atlas_ver;
-    if (at_gly_ver != ver) {
+    if (px && at_gly_ver != ver) {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, 0x812F);
@@ -349,7 +448,7 @@ static void at_glyph_draw(int x, int y, int w, int h, int cell) {
     p_glUniform1i(at_gly_uTex, 0);
     p_glUniform2f(at_gly_uOrg, (float)(x * R), (float)(y * R));
     p_glUniform2f(at_gly_uSize, (float)(w * R), (float)(h * R));
-    p_glUniform4f(at_gly_uCell, (float)(cell % 6) / 6.f, (float)(cell / 6) / 3.f, 1.f / 6.f, 1.f / 3.f);
+    p_glUniform4f(at_gly_uCell, (float)(cell % 6) / 6.f, (float)(cell / 6) / 3.f, cell == 255 ? -1.f : 1.f / 6.f, 1.f / 3.f);
     const float k = s_mod_raw ? 1.f : 1.f / 128.f;   /* the PS1 way: tint 0x80 = full brightness */
     p_glUniform4f(at_gly_uMod, s_mod_raw ? 1.f : s_mod_r * k, s_mod_raw ? 1.f : s_mod_g * k, s_mod_raw ? 1.f : s_mod_b * k, 1.f);
     p_glBindVertexArray(s_present_vao);
@@ -641,6 +740,34 @@ file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/atlantis_gpu_gl_renderer.c" "${_at_gl}")
 target_sources(at-game PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/atlantis_gpu_gl_renderer.c")
 set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/atlantis_gpu_gl_renderer.c" PROPERTIES
   INCLUDE_DIRECTORIES "${PSXRECOMP_ROOT}/runtime/src")
+# Clipping data with its fractions kept (gte.cpp copy; atlantis_pc.c section 6c). The signed projection the
+# runtime clips close polygons with was built from whole view-space units, while unclipped neighbours use the
+# full precision: up to several pixels apart near the camera, seen as hairline cracks.
+get_target_property(_at_srcs at-game SOURCES)
+list(FILTER _at_srcs EXCLUDE REGEX "[/\\]runtime[/\\]src[/\\]gte[.]cpp$")
+set_property(TARGET at-game PROPERTY SOURCES "${_at_srcs}")
+file(READ "${PSXRECOMP_ROOT}/runtime/src/gte.cpp" _at_gte)
+at_patch(_at_gte [==[const double z = (double)(mac3 >> 12);]==] [==[const double z = (double)mac3 / 4096.0;]==])
+at_patch(_at_gte [==[double hx = (double)gte->MAC1 * h_proj;]==] [==[double hx = (double)mac1 / 4096.0 * h_proj;]==])
+at_patch(_at_gte [==[(float)(gte->OFY / 65536.0 * z + (double)gte->MAC2 * h_proj),]==] [==[(float)(gte->OFY / 65536.0 * z + (double)mac2 / 4096.0 * h_proj),]==])
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/atlantis_gte.cpp" "${_at_gte}")
+target_sources(at-game PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/atlantis_gte.cpp")
+set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/atlantis_gte.cpp" PROPERTIES
+  INCLUDE_DIRECTORIES "${PSXRECOMP_ROOT}/runtime/src")
+# Close corners (gpu.c copy). Every polygon with a corner this close takes the exact path, not only those that
+# need cutting: a shared corner drawn from rounded units on one side and exact ones on the other opened a
+# hairline crack.
+get_target_property(_at_srcs at-game SOURCES)
+list(FILTER _at_srcs EXCLUDE REGEX "[/\\]runtime[/\\]src[/\\]gpu[.]c$")
+set_property(TARGET at-game PROPERTY SOURCES "${_at_srcs}")
+file(READ "${PSXRECOMP_ROOT}/runtime/src/gpu.c" _at_gpu)
+at_patch(_at_gpu [==[needs_clip |= p.z<p.near_z || x==-1024 || x==1023 || y==-1024 || y==1023;]==]
+[==[needs_clip |= p.z<4.0f*p.near_z || x==-1024 || x==1023 || y==-1024 || y==1023;]==])
+string(APPEND _at_gpu "\nint at_projective_on(void) { return gpu_ws_projective_enabled() != 0; }\n")
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/atlantis_gpu.c" "${_at_gpu}")
+target_sources(at-game PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/atlantis_gpu.c")
+set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/atlantis_gpu.c" PROPERTIES
+  INCLUDE_DIRECTORIES "${PSXRECOMP_ROOT}/runtime/src")
 # SPU DMA timing (dma.c copy). The stage intros upload sound data to the SPU about once a second and wait
 # for the transfer (SpuIsTransferCompleted: TestEvent on HwSPU / EvSpCOMP, 0x8007C890). The runtime finishes
 # a channel-4 transfer 48 cycles a word later, like the hardware: 3-5 VBlanks for these uploads, so the
@@ -656,4 +783,4 @@ file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/atlantis_dma.c" "${_at_dma}")
 target_sources(at-game PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/atlantis_dma.c")
 set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/atlantis_dma.c" PROPERTIES
   INCLUDE_DIRECTORIES "${PSXRECOMP_ROOT}/runtime/src")
-target_link_options(at-game PRIVATE "-Wl,--wrap=gr_wide_clear" "-Wl,--wrap=func_80045044" "-Wl,--wrap=func_8004629C" "-Wl,--wrap=func_80045FB0" "-Wl,--wrap=func_8005B5D0" "-Wl,--wrap=func_8005B430" "-Wl,--wrap=gr_draw_textured_rect" "-Wl,--wrap=func_80051C04" "-Wl,--wrap=sio_set_pad_state_slot" "-Wl,--wrap=gl_renderer_present" "-Wl,--wrap=host_osd_image" "-Wl,--wrap=host_osd_needs_present")
+target_link_options(at-game PRIVATE "-Wl,--wrap=gr_wide_clear" "-Wl,--wrap=func_80045044" "-Wl,--wrap=func_8004629C" "-Wl,--wrap=func_80045FB0" "-Wl,--wrap=func_8005B5D0" "-Wl,--wrap=func_8005B430" "-Wl,--wrap=gr_draw_textured_rect" "-Wl,--wrap=func_80051C04" "-Wl,--wrap=sio_set_pad_state_slot" "-Wl,--wrap=sio_set_pad_sticks" "-Wl,--wrap=gl_renderer_present" "-Wl,--wrap=host_osd_image" "-Wl,--wrap=host_osd_needs_present")

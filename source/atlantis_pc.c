@@ -451,6 +451,55 @@ void __wrap_func_8007020C(CPUState *cpu) {
     }
     __real_func_8007020C(cpu);
 }
+/* 7d. No spinning in VSync. v_wait keeps its timeout count on the stack (sp+16), so every turn stores and the
+ * runtime's idle skip (no stores allowed) never took it: the rest of every frame was emulated turn by turn, and
+ * the CPU boost made that four times as many turns. The same skip for this one loop: at its head 0x80070234,
+ * once turns repeat exactly (same registers, one store, no MMIO, the count one lower, the same cycles), guest
+ * time moves to the next device event in whole turns and the count drops by as many, as if they had run.
+ * ATLANTIS_WAITSKIP=0 turns it off. */
+extern int g_psx_call_bail, g_precise_mode, g_ls_mode, g_ls_replay_active;
+extern uint64_t g_guest_store_count, g_mmio_access_count;
+int psx_get_in_exception(void);
+int psx_idle_skip_is_enabled(void);
+uint32_t psx_idle_cycles_to_next_observable_event(void);
+void psx_advance_cycles(uint32_t cycles);
+uint64_t at_wait_skips, at_wait_turns;
+static int at_wait_skip(CPUState *cpu) {
+    static uint32_t gpr[32], hi, lo, count, quantum; static int have, streak;
+    static uint64_t cyc, stores, mmio;
+    const uint32_t slot = cpu->gpr[29] + 16u, n = at_r32(slot);
+    const uint64_t now = psx_cycle_count;
+    int same = have && g_guest_store_count == stores + 1u && g_mmio_access_count == mmio && n == count - 1u &&
+               cpu->hi == hi && cpu->lo == lo && now > cyc && now - cyc <= 32768u;
+    for (int i = 1; same && i < 32; i++) same = cpu->gpr[i] == gpr[i];
+    const uint32_t q = same ? (uint32_t)(now - cyc) : 0u;
+    streak = same && q == quantum ? streak + 1 : 0;
+    quantum = q;
+    if (!same) { for (int i = 1; i < 32; i++) gpr[i] = cpu->gpr[i]; hi = cpu->hi; lo = cpu->lo; }
+    have = 1; count = n; cyc = now; stores = g_guest_store_count; mmio = g_mmio_access_count;
+    if (streak < 4) return 0;
+    const uint32_t dist = psx_idle_cycles_to_next_observable_event();
+    if (dist <= q) return 0;                       /* one real turn reaches it */
+    uint32_t k = (dist + q - 1u) / q;
+    if ((int32_t)n < 3) return 0;                  /* the timeout itself always runs */
+    if (k > n - 2u) k = n - 2u;
+    if ((uint64_t)k * q > 1200000u) return 0;
+    at_w32(slot, n - k);
+    at_wait_skips++; at_wait_turns += k;
+    have = 0; streak = 0;                          /* the event may have changed anything: learn again */
+    psx_advance_cycles(k * q);
+    return 1;
+}
+void __real_psx_idle_note_check(CPUState *cpu, uint32_t check_pc);
+void __wrap_psx_idle_note_check(CPUState *cpu, uint32_t check_pc) {
+    static int on = -1;
+    if (check_pc == 0x80070234u && g_psx_ram) {
+        if (on < 0) { const char *e = getenv("ATLANTIS_WAITSKIP"); on = !(e && !strcmp(e, "0")); }
+        if (on && psx_idle_skip_is_enabled() && !g_ls_replay_active && !psx_get_in_exception() && !g_psx_call_bail &&
+            !g_precise_mode && !g_ls_mode && at_wait_skip(cpu)) return;
+    }
+    __real_psx_idle_note_check(cpu, check_pc);
+}
 /* 8. Fast loading (default on; ATLANTIS_FAST_LOADING=0 or the PC menu's LOADING row turns it off).
  * The game paces its own loads, a block about every 22 frames (a level: ~600 VBlanks, 10 s, whatever the
  * drive's speed: 2x and 4x drives measured the same), so the lever is the runtime's turbo loads: while the
@@ -478,7 +527,12 @@ static int at_loading_turbo(void) {   /* once a VBlank: 1 while turbo may be run
     /* Not the runtime's cdrom_fmv_stream_pending(): it also counts mode bit 0x20 (whole 2340-byte
      * sectors), which every Atlantis data load sets (0xA0); only the XA bit 0x40 marks speech/music/movies. */
     CDROMDebugState cd; cdrom_debug_snapshot(&cd);
-    g_turbo_loads_enabled = at_fast_loading_on() && fntrace_is_game_started()
+    /* Loading screens only. The levels also read their next area (53 blocks) while the player walks: turbo there
+     * froze the picture for a third of a second and skipped the game ahead, seen as a hang. State 2 = play,
+     * 4 = pause, 5 = backpack, in levels 2..14. */
+    const uint8_t lv = g_psx_ram ? g_psx_ram[0x95A1Eu] : 0, st = g_psx_ram ? g_psx_ram[0x95F86u] : 0;
+    const int in_play = lv >= 2 && lv <= 14 && (st == 2 || st == 4 || st == 5) && !getenv("ATLANTIS_OLDTURBO");
+    g_turbo_loads_enabled = !in_play && at_fast_loading_on() && fntrace_is_game_started()
                          && !cdrom_xa_stream_active() && !(cd.mode_reg & 0x40u);
     return g_turbo_loads_enabled && cdrom_load_in_progress();
 }
@@ -532,6 +586,75 @@ static void at_frozen_vblank(void);
 void at_prompts_vblank(void);
 void at_ach_vblank(void);       /* at_achievements.c */
 void at_pcmenu_vblank(void);
+
+/* 7c. Performance in the log. Once at start the host (Windows, or Wine/Proton and the Steam Deck), then
+ * a line a minute in runtime.log: guest VBlanks a second, how many host VBlanks ran late and the
+ * longest, the game's frame rate and its gaps, the render scale. A stutter report then says whether the
+ * game fell behind (and where: films or play) or the screen did. */
+typedef struct { int level, ceiling, pending; uint64_t steps, deferred, refused; int last_from, last_to;
+                 double last_ms, last_prep_ms, last_seed_ms, last_rects_ms, last_wide_ms; int last_rects;
+                 uint64_t hr_reallocs, wide_reallocs; } AtDynresStats;   /* = GlDynresStats (gpu_gl_renderer.h) */
+void gl_renderer_dynres_stats(AtDynresStats *out);
+#ifdef _WIN32
+__declspec(dllimport) void *__stdcall GetModuleHandleA(const char *name);
+__declspec(dllimport) void *__stdcall GetProcAddress(void *module, const char *name);
+#endif
+static void at_host_note(void) {
+    const char *wine = NULL, *sys = NULL;
+#ifdef _WIN32
+    void *nt = GetModuleHandleA("ntdll.dll");
+    if (nt) {
+        const char *(*gv)(void) = (const char *(*)(void))GetProcAddress(nt, "wine_get_version");
+        void (*hv)(const char **, const char **) = (void (*)(const char **, const char **))GetProcAddress(nt, "wine_get_host_version");
+        if (gv) wine = gv();
+        if (hv) { const char *rel = NULL; hv(&sys, &rel); }
+    }
+#endif
+    const char *deck = getenv("SteamDeck"), *proton = getenv("STEAM_COMPAT_DATA_PATH");
+    if (wine) printf("atlantis: host Wine %s on %s%s%s\n", wine, sys ? sys : "?", proton ? " (Proton)" : "",
+                     deck && !strcmp(deck, "1") ? ", Steam Deck" : "");
+    else printf("atlantis: host Windows\n");
+    fflush(stdout);
+}
+#ifdef AT_DEV_BUILD
+/* Testing: ATLANTIS_SLOW=70 holds the game at 70% speed, as a PC that can't keep up would. */
+static void at_slow_vblank(void) {
+    static double next; static int pct = -1;
+    if (pct < 0) { const char *e = getenv("ATLANTIS_SLOW"); pct = e ? atoi(e) : 0; }
+    if (pct < 5 || pct > 99) return;
+    for (;;) {
+        struct timespec ts; timespec_get(&ts, TIME_UTC);
+        const double now = ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
+        if (now < next && next - now < 1000.0) continue;
+        next = (now - next > 100.0 || next - now > 1000.0 ? now : next) + 100000.0 / 60.0 / pct;
+        return;
+    }
+}
+#endif
+static void at_perf_vblank(int movie) {
+    static double t0, last; static int init, calls, film, late25, late50, gaps50; static double worst;
+    static uint32_t gf_last; static double gf_t; static uint64_t steps0; static int frames;
+    struct timespec ts; timespec_get(&ts, TIME_UTC);
+    const double now = ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
+    const uint32_t gf = at_r32(0x8009675Cu);
+    if (!init) { init = 1; at_host_note(); t0 = last = gf_t = now; gf_last = gf; return; }
+    const double dt = now - last; last = now; calls++;
+    if (dt > 25.0) late25++;
+    if (dt > 50.0) late50++;
+    if (dt > worst) worst = dt;
+    film += movie != 0;
+    if (gf != gf_last) { if (!movie && gf - gf_last == 1u && now - gf_t > 50.0) gaps50++; frames += gf - gf_last == 1u; gf_last = gf; gf_t = now; }
+    if (now - t0 < 60000.0) return;
+    const double secs = (now - t0) / 1000.0;
+    AtDynresStats ds; memset(&ds, 0, sizeof ds); gl_renderer_dynres_stats(&ds);
+    printf("atlantis: last %.0f s: %.1f VBlanks/s (%d in films), late VBlanks >25 ms %d, >50 ms %d, longest %.0f ms; "
+           "game %.1f frames/s, gaps >50 ms %d; render scale %dx of %dx, %llu changes\n",
+           secs, calls / secs, film, late25, late50, worst, frames / secs, gaps50,
+           ds.level, ds.ceiling, (unsigned long long)(ds.steps - steps0));
+    fflush(stdout);
+    t0 = now; calls = film = late25 = late50 = gaps50 = frames = 0; worst = 0; steps0 = ds.steps;
+}
+
 void __wrap_psx_guest_cycle_scale_vblank(void) {
     if (g_psx_ram) at_intro_skip();
     at_pcmenu_vblank();
@@ -544,14 +667,18 @@ void __wrap_psx_guest_cycle_scale_vblank(void) {
      * as it is let and paces itself, so the boost only cost host time, and the game fell to ~44 VBlanks a
      * second (the opening film at 11 frames a second in uneven steps instead of a steady 15). */
     const int movie = mdec_recently_active(30);
-    if (movie && g_psx_ram) {   /* dev: ATLANTIS_MOVIELOG = per-VBlank movie timeline */
+#ifdef AT_DEV_BUILD
+    at_slow_vblank();
+#endif
+    if (g_psx_ram) at_perf_vblank(movie);
+    if (g_psx_ram) {   /* dev: ATLANTIS_MOVIELOG = per-VBlank timeline (movie frame, level byte at the end) */
         static FILE *ml; static int init;
         if (!init) { const char *e = getenv("ATLANTIS_MOVIELOG"); if (e) ml = fopen(e, "w"); init = 1; }
         if (ml) {
             struct timespec ts; timespec_get(&ts, TIME_UTC);
             GpuDisplayInfo di; gpu_get_display_info(&di);
-            fprintf(ml, "%u %u %u %.3f %llu %u %u\n", at_r32(0x80092054u), at_r32(0x80096678u), mdec_get_decode_count(),
-                    ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6, (unsigned long long)psx_cycle_count, di.display_x, di.display_y);
+            fprintf(ml, "%u %u %u %.3f %llu %u %u %d %u %u\n", at_r32(0x80092054u), at_r32(0x80096678u), mdec_get_decode_count(),
+                    ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6, (unsigned long long)psx_cycle_count, di.display_x, di.display_y, movie, (unsigned)g_psx_ram[0x95F86], at_r32(0x8009675Cu));
         }
     }
     /* Not before the game's own code runs: the BIOS boot (logo, reading SYSTEM.CNF) waits on disc
@@ -594,6 +721,9 @@ int psx_ws_x_margin(void);
 int psx_debug_display_aspect(int num, int den, int adaptive);
 void psx_mod_set_world_scene_predicate(int (*predicate)(void));
 void at_window_fit_aspect(int n, int d);
+void pgxp_set_preserve_projection(int enabled);
+void pgxp_set_tolerance(float pixels);
+void psx_mod_set_native_wide_projection_correction(int enabled);
 /* A level is on screen (also while paused or in the backpack, which draw over the still world): level byte
  * 0x80095A1E is a playable level (2..14) and the game state 0x80095F86 is 2 (play), 4 (pause) or 5
  * (backpack); 3 is the front end, 6 loading. Without this those menus, which stop the 3D, went 4:3. */
@@ -636,6 +766,9 @@ int at_aspect_index(void) {
 }
 static void at_apply_aspect(void) {
     static int done; if (done) return; done = 1;
+    psx_mod_set_native_wide_projection_correction(1);   /* section 6c; its clipping applies while wide */
+    pgxp_set_tolerance(-1.0f);   /* the default, 0.5, put every corner past half a pixel back on a whole one: wobble and cracks */
+    pgxp_set_preserve_projection(1);   /* unclipped neighbours exact too, or hairline cracks open beside clipped pieces */
     const char *e = getenv("ATLANTIS_ASPECT"); int n = 4, d = 3;
     if (e && sscanf(e, "%d:%d", &n, &d) == 2 && n > 0 && d > 0 && n * 3 > d * 4) at_set_aspect(n, d);
 }
@@ -768,6 +901,217 @@ void __wrap_func_8005B5D0(CPUState *cpu) {
     if (at_b5d0_ra && cpu->pc == at_b5d0_ra) { at_b5d0_ra = 0; at_in_b5d0 = 0; }
 }
 
+/* 6b. The sky. 0x8004F320 (a0 = sky mesh, a1 = packet pointer; returns the new pointer) draws the sky
+ * dome as 64 cells of Gouraud strips. The GTE cannot draw a triangle that reaches behind the camera (it
+ * clamps the corners to +-1024) and the GPU drops one wider than 1023 pixels, so the game skipped every
+ * cell with its last corner behind the camera and any cell beside the 512-wide picture: holes at the edges,
+ * largest when looking up, also at 4:3. Here each triangle is clipped properly to the
+ * picture (as wide as it is now) and written as the same packets, so nothing is missing or clamped.
+ *   cell table: 64 words at r32(mesh + 12) + mesh + 12, each the offset of a cell from itself (0 = none);
+ *   strips at cell + 0x14, vertices of 8 bytes: x 9 bits at 2, y 10 at 12, z 10 at 22, then the colour.
+ *   Low bits: first vertex bit 0 = winding; second = steps nearer in the ordering table; later ones
+ *   bit 0 = repeat the middle vertex (turns the strip), bit 1 = the strip goes on; -1 ends the list. */
+void pgxp_gte_push_sxy(int32_t x16, int32_t y16, uint16_t sz3, uint32_t packed);
+void pgxp_store_gte_reg(uint32_t addr, uint8_t reg);
+typedef struct { float x, y, z, r, g, b; } AtSkyV;
+static float at_sky_dist(const AtSkyV *v, int plane, const float *k) {
+    switch (plane) {
+    case 0: return v->z - 1.0f;
+    case 1: return v->x - k[0] * v->z;     /* left   */
+    case 2: return k[1] * v->z - v->x;     /* right  */
+    case 3: return v->y - k[2] * v->z;     /* top    */
+    default: return k[3] * v->z - v->y;    /* bottom */
+    }
+}
+static int at_sky_clip(AtSkyV *p, int n, const float *k) {
+    AtSkyV q[12];
+    for (int pl = 0; pl < 5 && n; pl++) {
+        int m = 0;
+        for (int i = 0; i < n; i++) {
+            const AtSkyV *a = &p[i], *b = &p[(i + 1) % n];
+            const float da = at_sky_dist(a, pl, k), db = at_sky_dist(b, pl, k);
+            if (da >= 0.0f) q[m++] = *a;
+            if ((da >= 0.0f) != (db >= 0.0f)) {
+                /* from the inside corner out, so neighbours sharing the edge get the same point */
+                const AtSkyV *s = da >= 0.0f ? a : b, *e = da >= 0.0f ? b : a;
+                const float ds = da >= 0.0f ? da : db, de = da >= 0.0f ? db : da, t = ds / (ds - de);
+                AtSkyV *o = &q[m++];
+                o->x = s->x + (e->x - s->x) * t; o->y = s->y + (e->y - s->y) * t; o->z = s->z + (e->z - s->z) * t;
+                o->r = s->r + (e->r - s->r) * t; o->g = s->g + (e->g - s->g) * t; o->b = s->b + (e->b - s->b) * t;
+            }
+        }
+        for (int i = 0; i < m; i++) p[i] = q[i];
+        n = m;
+    }
+    return n;
+}
+void __real_func_8004F320(CPUState *cpu);
+void __wrap_func_8004F320(CPUState *cpu) {
+    static int off = -1;
+    if (off < 0) off = getenv("ATLANTIS_OLDSKY") != NULL;
+    if (cpu->pc != 0u || off || !g_psx_ram) { __real_func_8004F320(cpu); return; }
+    const uint32_t *c = cpu->gte_ctrl;
+    const float H = (float)(uint16_t)c[26], ox = (float)(int32_t)c[24] / 65536.0f, oy = (float)(int32_t)c[25] / 65536.0f;
+    float R[9], T[3];
+    for (int i = 0; i < 9; i++) R[i] = (float)(int16_t)(c[i >> 1] >> ((i & 1) * 16)) / 4096.0f;
+    for (int i = 0; i < 3; i++) T[i] = (float)(int32_t)c[5 + i];
+    if (H < 1.0f) { __real_func_8004F320(cpu); return; }
+    const float m = (float)psx_ws_x_margin() + 8.0f;
+    const float k[4] = { (-m - ox) / H, (512.0f + m - ox) / H, (-8.0f - oy) / H, (264.0f - oy) / H };
+    uint32_t pkt = at_r32(0x80096FC8u);
+    const uint32_t ot = at_r32(at_r32(0x80096384u) + 0x44u) + at_r32(cpu->gpr[28] + 0x171Cu) * 4u;
+    const uint32_t mesh = cpu->gpr[4] + 12u, table = mesh + at_r32(mesh);
+    for (int cell = 0; cell < 64; cell++) {
+        const uint32_t at = table + (uint32_t)cell * 4u, rel = at_r32(at);
+        if (!rel) continue;
+        uint32_t p = at + rel + 0x14u;
+        for (int guard = 0; guard < 4096; guard++) {
+            uint32_t w = at_r32(p);
+            if (w == 0xFFFFFFFFu) break;
+            AtSkyV v[3];
+            int have = 0, wind = (int)(w & 1u), more = 1;
+            uint32_t slot = 0, head = 0;
+            while (more && guard++ < 4096) {
+                w = at_r32(p);
+                const uint32_t col = at_r32(p + 4u);
+                p += 8u;
+                const float x = (float)((int32_t)(w << 21) >> 23), y = (float)((int32_t)(w << 10) >> 22), z = (float)((int32_t)w >> 22);
+                AtSkyV n;
+                n.x = R[0] * x + R[1] * y + R[2] * z + T[0];
+                n.y = R[3] * x + R[4] * y + R[5] * z + T[1];
+                n.z = R[6] * x + R[7] * y + R[8] * z + T[2];
+                n.r = (float)(col & 255u); n.g = (float)((col >> 8) & 255u); n.b = (float)((col >> 16) & 255u);
+                if (have < 3) v[have++] = n; else { v[0] = v[1]; v[1] = v[2]; v[2] = n; }
+                if (have == 2) { slot = ot - (w & 3u) * 4u; head = at_r32(slot); }
+                if (have < 3) continue;
+                more = (int)((w >> 1) & 1u);
+                wind ^= 1;
+                const float det = v[0].x * (v[1].y * v[2].z - v[1].z * v[2].y) - v[0].y * (v[1].x * v[2].z - v[1].z * v[2].x)
+                                + v[0].z * (v[1].x * v[2].y - v[1].y * v[2].x);
+                if (wind ? det > 0.0f : det < 0.0f) {
+                    AtSkyV q[12];
+                    q[0] = v[0]; q[1] = v[1]; q[2] = v[2];
+                    const int cnt = at_sky_clip(q, 3, k);
+                    for (int i = 1; i + 1 < cnt; i++) {
+                        const AtSkyV *t[3] = { &q[0], &q[i], &q[i + 1] };
+                        at_w32(pkt, (head & 0xFFFFFFu) | 0x06000000u);
+                        for (int j = 0; j < 3; j++) {
+                            const float sx = ox + H * t[j]->x / t[j]->z, sy = oy + H * t[j]->y / t[j]->z;
+                            const int32_t x16 = (int32_t)(sx * 65536.0f), y16 = (int32_t)(sy * 65536.0f);
+                            const uint32_t xy = (uint32_t)(uint16_t)(x16 >> 16) | ((uint32_t)(uint16_t)(y16 >> 16) << 16);
+                            const uint32_t a = pkt + 4u + (uint32_t)j * 8u;
+                            const uint32_t rgb = (uint32_t)(t[j]->r + 0.5f) | ((uint32_t)(t[j]->g + 0.5f) << 8) | ((uint32_t)(t[j]->b + 0.5f) << 16);
+                            at_w32(a, rgb | (j ? 0u : 0x30000000u));
+                            at_w32(a + 4u, xy);
+                            pgxp_gte_push_sxy(x16, y16, (uint16_t)(t[j]->z < 1.0f ? 1.0f : t[j]->z), xy);
+                            pgxp_store_gte_reg(a + 4u, 14);
+                        }
+                        head = pkt & 0xFFFFFFu;
+                        pkt += 0x1Cu;
+                    }
+                }
+                if (w & 1u) { const AtSkyV s = v[1]; v[0] = s; v[1] = v[2]; v[2] = s; wind ^= 1; }
+            }
+            if (slot) at_w32(slot, head & 0xFFFFFFu);
+        }
+    }
+    at_w32(0x80096FC8u, pkt);
+    cpu->gpr[2] = pkt;
+    cpu->pc = cpu->gpr[31];
+}
+
+/* 6c. Walls and floors close to the camera. Polygons nearer than 0x300 are cut in four (0x80046A98), and in
+ * four again below 0x100, and the new corners are written as whole pixels made from clamped GTE results:
+ *   - a piece reaching behind the camera came out bent, facing the wrong way or over the GPU's 1023-pixel
+ *     limit, and was dropped: holes at the sides of the wide picture near walls;
+ *   - none of the new corners had an exact position or depth, so Precise 3D did nothing up close.
+ * The generated code reports its stores to the precision tracker (PSX_PGXP files), which is hooked here:
+ * after each new corner is stored (0x80047024 first cut, 0x80047B38 second) it gets its exact position,
+ * depth and signed projection, and the runtime clips the pieces that need it (wide projection correction,
+ * switched on in at_apply_aspect). The routine slides new corners between the straight
+ * middle of the edge and the true one by depth, to hide the cut from uncut neighbours; with textures in
+ * true perspective both lie on the same line and look the same, so the true one is always used. */
+typedef struct { float x, y, z, near_z; } AtProjection;   /* PGXPProjection */
+int  pgxp_active(void);
+int  pgxp_projection_tracking(void);
+void pgxp_gte_set_projection(const AtProjection *projection);
+int  at_projective_on(void);
+int  pgxp_load_projection(uint32_t addr, uint32_t packed, AtProjection *out);
+int  pgxp_get_gte_projection(uint32_t index, uint32_t packed, AtProjection *out);
+int  pgxp_get_gte_sxy_checked(uint32_t index, uint32_t expect, int check, int32_t *x16, int32_t *y16);
+int  pgxp_load_precise_word(uint32_t addr, uint32_t packed, int32_t *x16, int32_t *y16, uint16_t *z);
+int  gpu_texture_correction_enabled(void);
+void psx_mod_set_native_wide_projection_correction(int enabled);
+extern uint32_t g_debug_last_store_pc;
+static int at_near_off = -1;
+static int32_t at_clamp11(int32_t v) { return v < -1024 ? -1024 : v > 1023 ? 1023 : v; }
+static void at_near_corner(CPUState *cpu, uint32_t addr, int second) {
+    const uint32_t *g = cpu->gpr, sxy = cpu->gte_data[14];
+    const uint32_t a = g[18] + g[13] * 20u, b = g[18] + g[14] * 20u, wa = cpu->read_word(a), wb = cpu->read_word(b);
+    const int32_t z = (int32_t)cpu->read_word(addr + 4u);
+    int32_t ex, ey;
+    if (!pgxp_get_gte_sxy_checked(2, sxy, 1, &ex, &ey)) return;
+    /* The true middle of the edge in space. The game rounds the new corner to whole units before it is
+     * projected, which close up is pixels off the edge: a crack beside a neighbour that is not cut. */
+    AtProjection p, pa, pb;
+    int have = pgxp_load_projection(a, wa, &pa) && pgxp_load_projection(b, wb, &pb);
+    if (have) {
+        p.x = (pa.x + pb.x) * 0.5f; p.y = (pa.y + pb.y) * 0.5f; p.z = (pa.z + pb.z) * 0.5f; p.near_z = pa.near_z;
+        if (p.z >= 1.0f) {
+            const double x = (double)p.x / p.z, y = (double)p.y / p.z;
+            ex = (int32_t)((x < -4096.0 ? -4096.0 : x > 4095.0 ? 4095.0 : x) * 65536.0);
+            ey = (int32_t)((y < -4096.0 ? -4096.0 : y > 4095.0 ? 4095.0 : y) * 65536.0);
+        }
+    } else have = pgxp_get_gte_projection(2, sxy, &p);
+    if (!gpu_texture_correction_enabled()) {
+        /* As the game places it: the edge's middle on screen, or part of the way to the true corner. */
+        int32_t ax, ay, bx, by; uint16_t za, zb;
+        if (!pgxp_load_precise_word(a, wa, &ax, &ay, &za)) { ax = (int32_t)(int16_t)wa * 65536; ay = ((int32_t)wa >> 16) * 65536; }
+        if (!pgxp_load_precise_word(b, wb, &bx, &by, &zb)) { bx = (int32_t)(int16_t)wb * 65536; by = ((int32_t)wb >> 16) * 65536; }
+        const int middle = second ? cpu->read_word(g[29] + 332u) != 0u || z >= 0x180
+                                  : ((cpu->read_word(g[29] + 320u) >> (g[17] & 31u)) & 1u) || z >= (int32_t)g[25];
+        const double w = middle ? 1.0 : (double)(int32_t)cpu->gte_data[8] / 4096.0;
+        ex = (int32_t)(ex + (((double)ax + bx) * 0.5 - ex) * w);
+        ey = (int32_t)(ey + (((double)ay + by) * 0.5 - ey) * w);
+    }
+    const uint32_t word = ((uint32_t)at_clamp11(ex >> 16) & 0xFFFFu) | ((uint32_t)at_clamp11(ey >> 16) << 16);
+    cpu->write_word(addr, word);
+    pgxp_gte_push_sxy(ex, ey, (uint16_t)(z < 0 ? 0 : z > 0xFFFF ? 0xFFFF : z), word);
+    if (have) pgxp_gte_set_projection(&p);
+    pgxp_store_gte_reg(addr, 14);
+}
+void __real_psx_pgxp_store(CPUState *cpu, uint32_t instr, uint32_t addr, uint32_t value);
+void __wrap_psx_pgxp_store(CPUState *cpu, uint32_t instr, uint32_t addr, uint32_t value) {
+    __real_psx_pgxp_store(cpu, instr, addr, value);
+    if (instr != 0xAE620000u && instr != 0xADE200B4u) return;
+    if (at_near_off < 0) at_near_off = getenv("ATLANTIS_OLDNEAR") != NULL;
+    /* Widescreen only: at 4:3 the runtime cuts nothing at the camera, and exact corners beside clamped
+     * neighbours leave hairline cracks the original does not have. */
+    if (at_near_off || !pgxp_active() || !at_projective_on()) return;
+    if (g_debug_last_store_pc == 0x80047024u) at_near_corner(cpu, addr, 0);
+    else if (g_debug_last_store_pc == 0x80047B38u || g_debug_last_store_pc == 0x800481ECu) at_near_corner(cpu, addr, 1);
+}
+/* The pieces' facing test reads NCLIP's result (mfc2 $s4, MAC0). With a corner clamped or behind the
+ * camera that sign means nothing: take it from the true projections instead. */
+void __real_psx_pgxp_cop2(CPUState *cpu, uint32_t instr, uint32_t value, uint32_t addr);
+void __wrap_psx_pgxp_cop2(CPUState *cpu, uint32_t instr, uint32_t value, uint32_t addr) {
+    __real_psx_pgxp_cop2(cpu, instr, value, addr);
+    if (instr != 0x4814C000u || at_near_off > 0 || !at_projective_on()) return;
+    AtProjection p[3];
+    int bad = 0;
+    for (int i = 0; i < 3; i++) {
+        const uint32_t w = cpu->gte_data[12 + i];
+        const int32_t x = (int16_t)w, y = (int32_t)w >> 16;
+        if (!pgxp_get_gte_projection((uint32_t)i, w, &p[i])) return;
+        bad |= p[i].z < p[i].near_z || x == -1024 || x == 1023 || y == -1024 || y == 1023;
+    }
+    if (!bad) return;
+    const double d = (double)p[0].x * ((double)p[1].y * p[2].z - (double)p[1].z * p[2].y)
+                   - (double)p[0].y * ((double)p[1].x * p[2].z - (double)p[1].z * p[2].x)
+                   + (double)p[0].z * ((double)p[1].x * p[2].y - (double)p[1].y * p[2].x);
+    cpu->gpr[20] = d > 0.0 ? 1u : d < 0.0 ? 0xFFFFFFFFu : 0u;
+}
+
 /* Draw distance and detail. Per mesh, the caller (0x80045360 / 0x8004564C) loads a near and a far
  * depth into scratch 0x1F800050 / 0x1F800052, then 0x80045044 tests the mesh's bounding box:
  * dropped when its nearest corner is past far / 2. Meshes nearer than `near` go to the close
@@ -824,4 +1168,67 @@ unsigned atlantis_spu_dma_cycles_per_word(void) {
     static int c = -1;
     if (c < 0) { const char *e = getenv("ATLANTIS_SPUDMA"); c = e ? atoi(e) : 4; if (c < 1) c = 1; if (c > 48) c = 48; }
     return (unsigned)c;
+}
+
+/* ---- Sound while the game runs slow -------------------------------------------------------------------
+ * A slow PC makes less sound than the speakers play. The runtime trims its speed by 0.5% at most, so its
+ * buffer ran dry and the sound broke into fragments. When the buffer is low, this repeats short pieces
+ * (5-40 ms, joined where the waveform matches best), so the sound lasts longer at the same pitch. With
+ * the buffer healthy the samples pass through untouched. ATLANTIS_OLDSOUND turns it off. */
+enum { AT_ST_HIST = 2100, AT_ST_JOIN = 256, AT_ST_MIN = 220, AT_ST_MAX = 1764, AT_ST_IN = 4096 };
+static int16_t at_st_buf[(AT_ST_HIST + AT_ST_IN) * 2];
+static int at_st_hist, at_st_pend;      /* frames already played, then frames waiting for a join */
+static double at_st_need;               /* frames still to add */
+unsigned long long at_st_joins, at_st_added;
+int at_sound_old(void) {
+    static int old = -1;
+    if (old < 0) old = getenv("ATLANTIS_OLDSOUND") != NULL;
+    return old;
+}
+static int at_st_lag(const int16_t *now, int most) {   /* how far back the sound looks most like now */
+    int best = AT_ST_MIN, step = 4, lo = AT_ST_MIN, hi = most;
+    double top = -1e30;
+    for (int pass = 0; pass < 2; pass++) {
+        for (int d = lo; d <= hi; d += step) {
+            double xy = 0, yy = 1;
+            for (int i = 0; i < AT_ST_JOIN; i += 2) {
+                const double x = now[i * 2] + now[i * 2 + 1], y = now[(i - d) * 2] + now[(i - d) * 2 + 1];
+                xy += x * y; yy += y * y;
+            }
+            const double q = xy / sqrt(yy);
+            if (q > top) { top = q; best = d; }
+        }
+        lo = best - 3 < AT_ST_MIN ? AT_ST_MIN : best - 3; hi = best + 3 > most ? most : best + 3; step = 1;
+    }
+    return best;
+}
+/* in: n new frames. out: room for n + AT_ST_JOIN + AT_ST_MAX frames. Returns the frames to play. */
+int at_sound_stretch(const int16_t *in, int n, double fill_ms, double target_ms, int playing, int16_t *out) {
+    const double low = target_ms * 0.6;
+    if (n > AT_ST_IN - AT_ST_JOIN) n = AT_ST_IN - AT_ST_JOIN;
+    memcpy(at_st_buf + (at_st_hist + at_st_pend) * 2, in, (size_t)n * 4u);
+    at_st_pend += n;
+    if (!playing || fill_ms >= low) at_st_need = 0;
+    else at_st_need += n * 4.0 * (low - fill_ms) / low;
+    if (at_st_need > 2.0 * AT_ST_MAX) at_st_need = 2.0 * AT_ST_MAX;
+    int16_t *now = at_st_buf + at_st_hist * 2;
+    int made = 0, from = 0;
+    if (at_st_need >= 1.5 * AT_ST_MIN && at_st_hist >= AT_ST_HIST) {
+        if (at_st_pend < AT_ST_JOIN) return 0;
+        const int most = at_st_need > AT_ST_MAX ? AT_ST_MAX : (int)at_st_need, d = at_st_lag(now, most);
+        for (int i = 0; i < AT_ST_JOIN * 2; i++) {
+            const int w = i / 2;
+            out[i] = (int16_t)((now[i] * (AT_ST_JOIN - w) + now[i - d * 2] * w) / AT_ST_JOIN);
+        }
+        made = AT_ST_JOIN; from = AT_ST_JOIN - d;
+        at_st_need -= d; at_st_joins++; at_st_added += (unsigned)d;
+    }
+    memcpy(out + made * 2, now + from * 2, (size_t)(at_st_pend - from) * 4u);
+    made += at_st_pend - from;
+    at_st_hist += at_st_pend; at_st_pend = 0;
+    if (at_st_hist > AT_ST_HIST) {
+        memmove(at_st_buf, at_st_buf + (at_st_hist - AT_ST_HIST) * 2, AT_ST_HIST * 4u);
+        at_st_hist = AT_ST_HIST;
+    }
+    return made;
 }

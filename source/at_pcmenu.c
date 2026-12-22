@@ -17,7 +17,7 @@
  *    covers its three rows; on Screen Adjust a Down press (which the game ignores there) lights
  *    PC Options instead, and Up goes back;
  *  - Cross on PC Options turns the board into PC OPTIONS: Screen, Resolution, Smoothing, Filter,
- *    Draw Distance, Detail, Buttons, Loading and Exit, a smaller cell size so they fit. Left/Right (or
+ *    Draw Distance, Detail, Loading, Controls (a page: Buttons, Camera Turn and Tilt, Aim) and Exit, a smaller cell size so they fit. Left/Right (or
  *    Cross) change a value at once; Triangle, Circle or Exit go back. While it is open the game
  *    sees no buttons. Values are saved to launcher.ini ([options], as Shaolin Recomp's launcher).
  *  - at start-up the saved values are handed to the runtime and the rest of the port as the
@@ -39,7 +39,8 @@
 extern uint8_t *g_psx_ram;
 uint32_t psx_read_word(uint32_t addr);
 void psx_write_word(uint32_t addr, uint32_t val);
-int psx_dynres_force(int scale);
+int at_dynres_choose(int scale);   /* runtime main.cpp, Atlantis patch (runtime-CMakeLists.txt) */
+int at_dynres_cap(void);
 int gl_renderer_request_internal_scale(int scale);
 int gl_renderer_set_post_aa(int mode);
 int gl_renderer_post_aa(void);
@@ -87,8 +88,8 @@ static uint32_t rd32(uint32_t p) { uint32_t v; memcpy(&v, g_psx_ram + (p & 0x1FF
 static int dev_int(const char *name, int def) { const char *e = getenv(name); return e ? atoi(e) : def; }
 
 /* ---- Settings ------------------------------------------------------------- */
-enum { R_ASPECT, R_RES, R_AA, R_FILTER, R_DIST, R_DETAIL, R_BUTTONS, R_LOADING, R_EXIT, R_COUNT };
-static const char *row_label[R_COUNT] = {"SCREEN", "RESOLUTION", "SMOOTHING", "FILTER", "DISTANCE", "DETAIL", "BUTTONS", "LOADING", "EXIT"};
+enum { R_ASPECT, R_RES, R_AA, R_FILTER, R_DIST, R_DETAIL, R_BUTTONS, R_CAMX, R_CAMY, R_AIMY, R_LOADING, R_CONTROLS, R_EXIT, R_BACK, R_COUNT };
+static const char *row_label[R_COUNT] = {"SCREEN", "RESOLUTION", "SMOOTHING", "FILTER", "DISTANCE", "DETAIL", "BUTTONS", "CAM TURN", "CAM TILT", "AIM", "LOADING", "CONTROLS", "EXIT", "BACK"};
 static const char *aspect_names[] = {"4X3", "16X9", "21X9"};   /* the font has no colon */
 static const int aspect_n[] = {4, 16, 21}, aspect_d[] = {3, 9, 9};
 static const char *res_names[] = {"NATIVE", "720P", "1080P", "1440P", "4K"};
@@ -105,7 +106,17 @@ static const double detail_k[] = {1.0, 2.0, 4.0};
 static const char *button_names[] = {"AUTO", "PS1", "XBOX", "PS5", "KEYBOARD"};
 static const int button_pin[] = {99, 0, 1, 2, 3};
 static const char *button_env[] = {"auto", "original", "xbox", "playstation", "keyboard"};
+/* The two pages' rows: PC OPTIONS, and its CONTROLS. */
+static const int page_rows[2][9] = {{R_ASPECT, R_RES, R_AA, R_FILTER, R_DIST, R_DETAIL, R_LOADING, R_CONTROLS, R_EXIT},
+                                    {R_BUTTONS, R_CAMX, R_CAMY, R_AIMY, R_BACK}};
+static const int page_n[2] = {9, 5};
+static int page_no;
 static int v[R_COUNT];
+/* Camera left/right, camera up/down (right stick), aiming up/down (left stick and D-pad while the
+ * crosshair shows: the game's own way is a flight stick's, up looks down). 1 = turned round. */
+static int invert[3];
+static const char *invert_key[] = {"invert_camera_x", "invert_camera_y", "invert_aim_y"};
+static const char *invert_env[] = {"ATLANTIS_INVERT_CAMERA_X", "ATLANTIS_INVERT_CAMERA_Y", "ATLANTIS_INVERT_AIM_Y"};
 static char ini[MAX_PATH];
 
 static void ini_path(void) {
@@ -141,6 +152,7 @@ __attribute__((constructor)) static void at_pcmenu_defaults(void) {
     if ((x = ini_get("mouse", 2)) >= 0) env_default("ATLANTIS_MOUSE", x ? "1" : "0");
     if ((x = ini_get("intro_skip", 3)) >= 0) { snprintf(t, sizeof t, "%d", x); env_default("ATLANTIS_INTRO_SKIP", t); }
     start_filter = ini_get("filter", 3);
+    for (int i = 0; i < 3; i++) { const char *e = getenv(invert_env[i]); invert[i] = e ? atoi(e) != 0 : ini_get(invert_key[i], 2) == 1; }
 }
 void at_pcmenu_vblank(void) {
     static int done; if (done) return; done = 1;
@@ -151,12 +163,16 @@ static int nearest(const double *k, int n, double want) {
     int b = 0; for (int i = 1; i < n; i++) if (fabs(k[i] - want) < fabs(k[b] - want)) b = i;
     return b;
 }
+static int res_choice = -1;   /* the resolution picked on this page this session */
 /* The page shows what is in force now (launcher.ini, environment or defaults). */
 static void read_state(void) {
     v[R_ASPECT] = at_aspect_index();
+    /* Resolution: the one chosen, not the scale drawn this moment (dynamic resolution lowers that for a
+     * while when the graphics card falls behind). */
     GlDynresStats st; memset(&st, 0, sizeof st); gl_renderer_dynres_stats(&st);
-    int s = st.level > 0 ? st.level : 1; v[R_RES] = 0;
+    int s = at_dynres_cap() > 0 ? at_dynres_cap() : st.level > 0 ? st.level : 1; v[R_RES] = 0;
     for (int i = 0; i < 5; i++) if (res_scale[i] <= s) v[R_RES] = i;
+    if (res_choice >= 0) v[R_RES] = res_choice;   /* above the start-up surfaces: applies from the next start */
     v[R_AA] = gl_renderer_post_aa(); if (v[R_AA] < 0 || v[R_AA] > 2) v[R_AA] = 0;
     const int f = gr_texture_filter(); v[R_FILTER] = f == 3 ? 2 : f == 1 ? 1 : 0;
     double kf = 1, kn = 1; at_get_view(&kf, &kn);
@@ -164,15 +180,16 @@ static void read_state(void) {
     const int p = at_prompts_pinned(); v[R_BUTTONS] = 0;
     for (int i = 0; i < 5; i++) if (button_pin[i] == p) v[R_BUTTONS] = i;
     v[R_LOADING] = at_fast_loading_on() ? 0 : 1;
+    for (int i = 0; i < 3; i++) v[R_CAMX + i] = invert[i];
 }
 static int wrapi(int x, int n) { return (x % n + n) % n; }
 static void change(int row, int dir) {
     switch (row) {
     case R_ASPECT: v[row] = wrapi(v[row] + dir, 3); at_set_aspect(aspect_n[v[row]], aspect_d[v[row]]); save_int("aspect", v[row]); break;
     case R_RES:
-        v[row] = wrapi(v[row] + dir, 5);
+        v[row] = wrapi(v[row] + dir, 5); res_choice = v[row];
         /* Live up to the scale the render surfaces were made for at start-up; past it, from the next start. */
-        if (psx_dynres_force(res_scale[v[row]]) < 0) gl_renderer_request_internal_scale(res_scale[v[row]]);
+        if (at_dynres_choose(res_scale[v[row]]) < 0) gl_renderer_request_internal_scale(res_scale[v[row]]);
         save_int("resolution", v[row]); break;
     case R_AA: v[row] = wrapi(v[row] + dir, 3); gl_renderer_set_post_aa(v[row]); save_int("antialiasing", v[row]); break;
     case R_FILTER: v[row] = wrapi(v[row] + dir, 3); gr_set_texture_filter(filter_modes[v[row]]); save_int("filter", v[row]); break;
@@ -180,6 +197,8 @@ static void change(int row, int dir) {
         v[row] = wrapi(v[row] + dir, 3); at_set_view(dist_k[v[R_DIST]], detail_k[v[R_DETAIL]]);
         save_int(row == R_DIST ? "draw_distance" : "detail", v[row]); break;
     case R_BUTTONS: v[row] = wrapi(v[row] + dir, 5); at_prompts_set_style(button_pin[v[row]]); save_int("buttons", v[row]); break;
+    case R_CAMX: case R_CAMY: case R_AIMY:
+        v[row] = !v[row]; invert[row - R_CAMX] = v[row]; save_int(invert_key[row - R_CAMX], v[row]); break;
     case R_LOADING: v[row] = !v[row]; at_set_fast_loading(!v[row]); save_int("fast_loading", !v[row]); break;
     }
 }
@@ -192,6 +211,7 @@ static const char *row_value(int row) {
     case R_DIST: return dist_names[v[row]];
     case R_DETAIL: return detail_names[v[row]];
     case R_BUTTONS: return button_names[v[row]];
+    case R_CAMX: case R_CAMY: case R_AIMY: return v[row] ? "INVERTED" : "ORIGINAL";
     case R_LOADING: return v[row] ? "NORMAL" : "FAST";
     }
     return NULL;
@@ -223,8 +243,8 @@ static void mouse_hover(double fx, double fy) {
     const double x = fx * 512.0, y = fy * 256.0 + MOUSE_Y0;
     if (x < 230 || x > 484) return;                                   /* the chalkboard */
     if (page_open) {
-        const int r = (int)floor((y - (PAGE_Y0 - 2)) / PAGE_STEP);
-        if (r >= 0 && r < R_COUNT) page_row = r;
+        const int r = (int)floor(page_no ? (y - (PAGE_Y0 + 4)) / (PAGE_STEP + 3) : (y - (PAGE_Y0 - 2)) / PAGE_STEP);
+        if (r >= 0 && r < page_n[page_no]) page_row = r;
     } else {
         const int r = (int)floor((y - (ROW_Y0 - 2)) / ROW_STEP);       /* Controller, Sound, Screen Adjust, PC Options */
         if (r < 0 || r > 3) return;
@@ -254,13 +274,28 @@ static uint16_t mouse_apply(uint16_t buttons) {
 }
 
 /* ---- Input: the game's pad 1 ----------------------------------------------- */
+static uint32_t aim_vbl; static int aim_seen;
+void at_aim_seen(void) { aim_vbl = rd32(0x80000000u | VBLANKS); aim_seen = 1; }   /* at_prompts.c: the crosshair was drawn */
+static int aim_flipped(void) { return invert[2] && aim_seen && g_psx_ram && rd32(0x80000000u | VBLANKS) - aim_vbl < 6u; }
+static uint16_t aim_buttons(uint16_t b) {   /* active-low */
+    return aim_flipped() ? (uint16_t)((b & ~(BTN_UP | BTN_DOWN)) | (b & BTN_UP ? BTN_DOWN : 0) | (b & BTN_DOWN ? BTN_UP : 0)) : b;
+}
+void __real_sio_set_pad_sticks(int slot, uint8_t lx, uint8_t ly, uint8_t rx, uint8_t ry);
+void __wrap_sio_set_pad_sticks(int slot, uint8_t lx, uint8_t ly, uint8_t rx, uint8_t ry) {
+    if (slot == 0) {
+        if (invert[0]) rx = (uint8_t)(255 - rx);
+        if (invert[1]) ry = (uint8_t)(255 - ry);
+        if (aim_flipped()) ly = (uint8_t)(255 - ly);
+    }
+    __real_sio_set_pad_sticks(slot, lx, ly, rx, ry);
+}
 void __real_sio_set_pad_state_slot(int slot, uint16_t buttons);
 static uint16_t last_real = 0xFFFFu, swallowed;
 void __wrap_sio_set_pad_state_slot(int slot, uint16_t buttons) {
     if (slot == 0) buttons = mouse_apply(buttons);
     if (slot != 0 || !option_screen()) {
         if (slot == 0) { last_real = buttons; swallowed = 0; page_open = 0; pc_sel = 0; was_on_screen = 0; }
-        __real_sio_set_pad_state_slot(slot, buttons);
+        __real_sio_set_pad_state_slot(slot, slot == 0 ? aim_buttons(buttons) : buttons);
         return;
     }
     if (!was_on_screen) { was_on_screen = 1; pc_sel = 0; page_open = 0; read_state(); }
@@ -269,14 +304,17 @@ void __wrap_sio_set_pad_state_slot(int slot, uint16_t buttons) {
     swallowed &= held;                                   /* a released button is the game's again */
     const uint32_t cursor = rd32(0x80000000u | OPT_CURSOR);
     if (page_open) {
-        if (pressed & BTN_UP) page_row = wrapi(page_row - 1, R_COUNT);
-        if (pressed & BTN_DOWN) page_row = wrapi(page_row + 1, R_COUNT);
-        if (pressed & (BTN_LEFT | BTN_RIGHT)) change(page_row, (pressed & BTN_LEFT) ? -1 : 1);
-        if ((pressed & BTN_CROSS) && page_row != R_EXIT) change(page_row, 1);
-        if ((pressed & (BTN_TRIANGLE | BTN_CIRCLE)) || ((pressed & BTN_CROSS) && page_row == R_EXIT)) { page_open = 0; pc_sel = 1; }
+        if (pressed & BTN_UP) page_row = wrapi(page_row - 1, page_n[page_no]);
+        if (pressed & BTN_DOWN) page_row = wrapi(page_row + 1, page_n[page_no]);
+        const int row = page_rows[page_no][page_row];
+        if (pressed & (BTN_LEFT | BTN_RIGHT)) change(row, (pressed & BTN_LEFT) ? -1 : 1);
+        if ((pressed & BTN_CROSS) && row == R_CONTROLS) { page_no = 1; page_row = 0; }
+        else if ((pressed & (BTN_TRIANGLE | BTN_CIRCLE)) || ((pressed & BTN_CROSS) && (row == R_EXIT || row == R_BACK))) {
+            if (page_no) { page_no = 0; page_row = 7; } else { page_open = 0; pc_sel = 1; }
+        } else if (pressed & BTN_CROSS) change(row, 1);
         swallowed |= held;
     } else if (cursor == 2u) {
-        if (pc_sel && (pressed & BTN_CROSS)) { page_open = 1; page_row = 0; read_state(); swallowed |= held; }
+        if (pc_sel && (pressed & BTN_CROSS)) { page_open = 1; page_no = page_row = 0; read_state(); swallowed |= held; }
         else if (pc_sel && (pressed & (BTN_DOWN | BTN_UP))) { if (pressed & BTN_UP) pc_sel = 0; swallowed |= held & (BTN_DOWN | BTN_UP); }
         else if (!pc_sel && (pressed & BTN_DOWN)) { pc_sel = 1; swallowed |= BTN_DOWN; }
     } else pc_sel = 0;
@@ -285,7 +323,7 @@ void __wrap_sio_set_pad_state_slot(int slot, uint16_t buttons) {
 
 /* ---- Drawing --------------------------------------------------------------- */
 typedef struct { int16_t x, y; uint8_t flags, small; uint32_t colour; char text[24]; } Item;
-static Item queue[24]; static int q_len, q_pos;
+static Item queue[32]; static int q_len, q_pos;
 /* The small capitals (the game's own switch, 0x800A2C50): ctx +0x2C 0x050000D8, +0x38 0x104, cell 8 x 8;
  * the chalk font is 0x050000AF, 0x101, 22 x 22. Both are glyph sets of font resource 0x90 (+0x28). */
 static uint8_t font_saved[8]; static int font_changed;
@@ -326,12 +364,13 @@ static void add(int x, int flags, int y, const char *text, uint32_t colour, int 
 static void page_items(void) {
     const int y0 = dev_int("ATLANTIS_PCM_Y0", PAGE_Y0), step = dev_int("ATLANTIS_PCM_STEP", PAGE_STEP);
     const int lx = dev_int("ATLANTIS_PCM_LX", LABEL_X), vx = dev_int("ATLANTIS_PCM_VX", VALUE_X);
-    for (int r = 0; r < R_COUNT; r++) {
+    for (int r = 0; r < page_n[page_no]; r++) {
+        const int row = page_rows[page_no][r], sub = page_no ? r * (step + 3) + 6 : r * step;
         const uint32_t col = r == page_row ? lit_col : COL_DIM;
-        const char *val = row_value(r);
-        if (!val) { add(X_CENTRE, 6, y0 + r * step + 4, row_label[r], col, 1); continue; }
-        add(lx, 4, y0 + r * step, row_label[r], col, 1);
-        add(vx, 4, y0 + r * step, val, col, 1);
+        const char *val = row_value(row);
+        if (!val) { add(X_CENTRE, 6, y0 + sub + 4, row_label[row], col, 1); continue; }
+        add(lx, 4, y0 + sub, row_label[row], col, 1);
+        add(vx, 4, y0 + sub, val, col, 1);
     }
 }
 
@@ -380,7 +419,7 @@ void __wrap_func_80051C04(CPUState *cpu) {
         if (row >= 0 && tag_slot(cpu, 6, &col) >= 0 && (col & 0xFFFFFFu) != (COL_DIM & 0xFFFFFFu)) lit_col = col;   /* the cursor row's pulse */
         if (page_open) {
             if (row >= 0) { cpu->pc = ra; return; }                       /* the game's own rows: hidden */
-            psx_write_word(cpu->gpr[29] + 20u, put_text(23, "PC OPTIONS"));   /* the title */
+            psx_write_word(cpu->gpr[29] + 20u, put_text(31, page_no ? "CONTROLS" : "PC OPTIONS"));   /* the title */
             page_items();
         } else if (row >= 0) {
             tag_set(cpu, 2, (uint16_t)(ROW_Y0 + row * ROW_STEP));

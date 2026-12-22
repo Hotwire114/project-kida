@@ -380,7 +380,15 @@ int at_prompts_cell(int x, int y, int w, int h, int u, int v, int cx, int cy, un
  * cross (232,160), circle (208,160), square (128,176), triangle (152,176) and 32x14 L1 (144,160),
  * R1 (176,160); the CLUT gives each its colour, so it is not checked. With a PC style chosen they
  * become the same buttons as in the text, in a 2:1 box of the sprite's height centred on it. */
+void at_aim_seen(void);   /* at_pcmenu.c */
 int at_prompts_sprite(int x, int y, int w, int h, int u, int v, unsigned tp) {
+    if (w == 38 && h == 21 && u == 64 && v == 64) at_aim_seen();
+    /* The aiming view's crosshair, a 38x21 half-transparent sprite: drawn smooth at any resolution. */
+    if (w == 38 && h == 21 && u == 64 && v == 64 && !at_glyph_unavailable) {
+        static int own = -1;
+        if (own < 0) { const char *e = getenv("ATLANTIS_CROSSHAIR"); own = !(e && !strcmp(e, "original")); }
+        if (own) { gr_wide_clear_margins(x, y, h, 255, 0x40 | (w << 8)); return 1; }
+    }
     if (h < 12 || h > 16 || (w != 24 && w != 32) || (tp & 0x19F) != 0x01E) return 0;
     if (g_style <= ST_ORIGINAL || !at_glyph_atlas || at_glyph_unavailable) return 0;
     int b = -1;

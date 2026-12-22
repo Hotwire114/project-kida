@@ -9,7 +9,7 @@
  *
  * Settings live in <game folder>\launcher.ini [options], the same keys and values the game's own
  * PC OPTIONS page reads and writes (at_pcmenu.c): aspect, resolution, antialiasing, filter,
- * draw_distance, detail, buttons, fast_loading, mouse, intro_skip. The launcher only adds window, vsync,
+ * draw_distance, detail, buttons, fast_loading, mouse, intro_skip, invert_camera_x, invert_camera_y, invert_aim_y. The launcher only adds window, vsync,
  * keyboard and precise_3d (written into game.toml).
  *
  * Switches: --render-preview <page> <out.bmp>  draws one page to a file and exits (tests);
@@ -35,7 +35,7 @@
 #include "zip_extract.h"
 #include "report_zip.h"
 
-#define AT_VERSION "0.9.2"
+#define AT_VERSION "0.9.3"
 #define APP_TITLE L"Project Kida \u2014 Atlantis native recomp"
 #define EXE_NAME "SCES_035.33"
 #define EXE_NAME_W L"SCES_035.33"
@@ -68,10 +68,12 @@ static int opt_fast_loading = 1;
 static int opt_pgxp = 1;         /* precise 3D: PGXP geometry + perspective-correct textures ("precise_3d") */
 static int opt_intro = 1;        /* intro: full, skip the logos, straight to the title ("intro_skip") */
 static int opt_mouse = 1;        /* mouse in the game's menus ("mouse") */
+static int opt_inv_camx, opt_inv_camy, opt_inv_aimy;   /* turned-round camera and aiming ("invert_camera_x", "invert_camera_y", "invert_aim_y") */
 static int opt_ach_popups = 1;   /* the game's achievement cards ("achievement_popups", read by at_achievements.c) */
 static int opt_keys;
 static int opt_update = 1;       /* automatic launcher updates ("auto_update") */             /* keyboard: 0 PC layout, 1 classic, 2 custom (keybinds.ini left alone) */
 static const wchar_t *keys_names[] = {L"PC (WASD)", L"Classic (arrows)", L"Custom"};
+static const wchar_t *invert_names[] = {L"Original", L"Inverted"};
 static const wchar_t *res_names[] = {L"Native", L"720p", L"1080p", L"1440p", L"4K"};
 static const char *res_values[] = {"native", "720p", "1080p", "1440p", "4k"};
 static const wchar_t *window_names[] = {L"Window", L"Borderless", L"Fullscreen"};
@@ -109,7 +111,7 @@ static void save_settings(void) {
     W_(L"resolution", opt_res) W_(L"aspect", opt_aspect) W_(L"window", opt_window) W_(L"filter", opt_filter)
     W_(L"antialiasing", opt_aa) W_(L"draw_distance", opt_dist) W_(L"detail", opt_detail) W_(L"buttons", opt_buttons)
     W_(L"vsync", opt_vsync) W_(L"fast_loading", opt_fast_loading) W_(L"keyboard", opt_keys)
-    W_(L"precise_3d", opt_pgxp) W_(L"intro_skip", opt_intro) W_(L"mouse", opt_mouse) W_(L"achievement_popups", opt_ach_popups)
+    W_(L"precise_3d", opt_pgxp) W_(L"intro_skip", opt_intro) W_(L"mouse", opt_mouse) W_(L"invert_camera_x", opt_inv_camx) W_(L"invert_camera_y", opt_inv_camy) W_(L"invert_aim_y", opt_inv_aimy) W_(L"achievement_popups", opt_ach_popups)
 #undef W_
 }
 static void load_settings(void) {
@@ -119,7 +121,9 @@ static void load_settings(void) {
     opt_window = ini_int(L"window", 0, 3); opt_filter = ini_int(L"filter", 0, 3); opt_aa = ini_int(L"antialiasing", 1, 3);
     opt_dist = ini_int(L"draw_distance", 1, 3); opt_detail = ini_int(L"detail", 2, 3);   /* the game's own PC defaults: far x2, near x4 */
     opt_buttons = ini_int(L"buttons", 0, 5); opt_vsync = ini_int(L"vsync", 1, 2); opt_fast_loading = ini_int(L"fast_loading", 1, 2);
-    opt_keys = ini_int(L"keyboard", 0, 3); opt_pgxp = ini_int(L"precise_3d", 1, 2); opt_intro = ini_int(L"intro_skip", 1, 3); opt_mouse = ini_int(L"mouse", 1, 2); opt_ach_popups = ini_int(L"achievement_popups", 1, 2); opt_update = (int)GetPrivateProfileIntW(L"options", L"auto_update", 1, ini) != 0;
+    opt_keys = ini_int(L"keyboard", 0, 3); opt_pgxp = ini_int(L"precise_3d", 1, 2); opt_intro = ini_int(L"intro_skip", 1, 3); opt_mouse = ini_int(L"mouse", 1, 2);
+    opt_inv_camx = ini_int(L"invert_camera_x", 0, 2); opt_inv_camy = ini_int(L"invert_camera_y", 0, 2); opt_inv_aimy = ini_int(L"invert_aim_y", 0, 2);
+    opt_ach_popups = ini_int(L"achievement_popups", 1, 2); opt_update = (int)GetPrivateProfileIntW(L"options", L"auto_update", 1, ini) != 0;
     if (first && GetFileAttributesW(store) != INVALID_FILE_ATTRIBUTES) save_settings();   /* the game reads the same file */
 }
 static void refresh_install_state(void) {
@@ -622,7 +626,7 @@ static int write_game_config(wchar_t *out) {
     wchar_t seeds[32768], gen[32768]; join(seeds, store, L"compile\\seeds.txt"); join(gen, store, L"compile\\framework-generated");
     fputs("[recompiler]\nstrict=true\nseeds=", f); toml_path(f, seeds); fputs("\nout_dir=", f); toml_path(f, gen); fputs("\n", f);
     fputs("[runtime]\nwindow_title=\"Project Kida\"\nbios_hle=false\nopenbios=true\nidle_skip=true\nfast_boot=true\nmemcard_dir=", f); toml_path(f, saves);   /* fast_boot: no BIOS start-up screen (as Shaolin) */
-    fprintf(f, "\n[video]\nrenderer=\"opengl\"\nwindow_width=1280\ninternal_resolution=\"%s\"\ndynamic_resolution=false\ntexture_filtering=\"%s\"\nantialiasing_mode=\"%s\"\nvsync=\"%s\"\ngeometry_correction=%s\nperspective_texturing=%s\n",
+    fprintf(f, "\n[video]\nrenderer=\"opengl\"\nwindow_width=1280\ninternal_resolution=\"%s\"\ndynamic_resolution=true\ndynamic_resolution_min=\"native\"\ntexture_filtering=\"%s\"\nantialiasing_mode=\"%s\"\nvsync=\"%s\"\ngeometry_correction=%s\nperspective_texturing=%s\n",
             res_values[opt_res], filter_values[opt_filter], aa_values[opt_aa], opt_vsync ? "on" : "off",
             opt_pgxp ? "true" : "false", opt_pgxp ? "true" : "false");
     /* Player 1 is the first controller connected, now or later (the runtime opens one when it is
@@ -666,7 +670,7 @@ static void play(void) {
      * shell would win over it (the game only fills in the ones that are not set). */
     static const wchar_t *env[] = {L"ATLANTIS_ASPECT", L"PSX_INTERNAL_RESOLUTION", L"PSX_AA_MODE", L"ATLANTIS_DRAWDIST",
                                    L"ATLANTIS_DETAIL", L"ATLANTIS_PROMPTS", L"ATLANTIS_FAST_LOADING",
-                                   L"ATLANTIS_MOUSE", L"ATLANTIS_INTRO_SKIP", L"ATLANTIS_ACH_POPUPS", L"ATLANTIS_ACHIEVEMENTS"};
+                                   L"ATLANTIS_MOUSE", L"ATLANTIS_INVERT_CAMERA_X", L"ATLANTIS_INVERT_CAMERA_Y", L"ATLANTIS_INVERT_AIM_Y", L"ATLANTIS_INTRO_SKIP", L"ATLANTIS_ACH_POPUPS", L"ATLANTIS_ACHIEVEMENTS"};
     for (size_t i = 0; i < sizeof env / sizeof *env; i++) SetEnvironmentVariableW(env[i], NULL);
     swprintf(cmd, 65536, L"\"%ls\" --game \"%ls\" --no-launcher", exe, cfg);
     wchar_t log[32768]; join(log, store, L"runtime.log");
@@ -725,9 +729,11 @@ static int rows(Row *r) {
         r[n++] = (Row){L"Pop-ups", opt_ach_popups ? L"On" : L"Off"};   /* row ACH_SHOWN */
         r[n++] = (Row){L"Back", NULL}; break;
     case P_CONTROLS:
-        r[n++] = (Row){L"Keyboard layout", keys_names[opt_keys]};
+        r[n++] = (Row){L"Keyboard", keys_names[opt_keys]};
         r[n++] = (Row){L"Edit keyboard keys", NULL};
         r[n++] = (Row){L"Mouse in menus", opt_mouse ? L"On" : L"Off"};
+        r[n++] = (Row){L"Camera turn", invert_names[opt_inv_camx]}; r[n++] = (Row){L"Camera tilt", invert_names[opt_inv_camy]};
+        r[n++] = (Row){L"Aim up/down", invert_names[opt_inv_aimy]};
         r[n++] = (Row){L"Back", NULL}; break;
     case P_OPTIONS:
         r[n++] = (Row){L"Render resolution", res_names[opt_res]}; r[n++] = (Row){L"Aspect ratio", aspect_names[opt_aspect]};
@@ -746,7 +752,7 @@ static int rows(Row *r) {
 }
 static const wchar_t *help_for(void) {
     if (page == P_OPTIONS) switch (sel) {
-        case O_RES: return L"The resolution the game's 3D is drawn at: up to 4K, scaled to your window. Also in the game: Options > PC Options.";
+        case O_RES: return L"The resolution the game's 3D is drawn at, up to 4K. Lowered for a while if your graphics card falls behind. Also in the game: Options > PC Options.";
         case O_ASPECT: return opt_aspect ? L"A wider 3D view of each level, not a stretched picture. The HUD, movies and menus keep their shape."
                                          : L"The PlayStation's own 4:3 picture.";
         case O_WINDOW: return opt_window == 1 ? L"Borderless: a window the size of your screen, instant Alt+Tab." : opt_window == 2 ? L"Fullscreen: exclusive fullscreen, the display switches to the game." : L"A normal window. Alt+Enter switches to fullscreen in game.";
@@ -771,6 +777,10 @@ static const wchar_t *help_for(void) {
         case 1: return L"Opens keybinds.ini in Notepad and switches the layout to Custom.";
         case 2: return opt_mouse ? L"In the game's menus: move the mouse to point, click to choose, right-click to go back, the wheel to move up and down."
                                  : L"The game's menus ignore the mouse.";
+        case 3: return L"Left and right on the right stick. Inverted turns the camera the other way around Milo. If you swapped the right stick in input.ini yourself, undo that first.";
+        case 4: return L"Up and down on the right stick. Inverted tilts the camera the other way. If you swapped the right stick in input.ini yourself, undo that first.";
+        case 5: return opt_inv_aimy ? L"While aiming, pushing up looks up and pushing down looks down."
+                                    : L"While aiming, pushing up looks down and pushing down looks up, like a flight stick: the PlayStation game's own way.";
     }
     if (page == P_IMPORT) return sel == 1 ? L"Where the game is installed (about 5 GB). Choose to pick another folder or drive."
                                           : L"Pick the .cue of your own Atlantis: The Lost Empire disc (Europe, SCES-03533). Nothing of the game is downloaded.";
@@ -786,7 +796,8 @@ static const wchar_t *help_for(void) {
     return NULL;
 }
 static void change(int dir) {
-    if (page == P_CONTROLS) { if (sel == 0) { opt_keys = (opt_keys + (dir > 0 ? 1 : 2)) % 3; save_settings(); } else if (sel == 2) { opt_mouse = !opt_mouse; save_settings(); } return; }
+    if (page == P_CONTROLS) { if (sel == 0) { opt_keys = (opt_keys + (dir > 0 ? 1 : 2)) % 3; save_settings(); } else if (sel == 2) { opt_mouse = !opt_mouse; save_settings(); }
+        else if (sel >= 3 && sel <= 5) { int *o = sel == 3 ? &opt_inv_camx : sel == 4 ? &opt_inv_camy : &opt_inv_aimy; *o = !*o; save_settings(); } return; }
     if (page == P_ACH) { if (sel == ACH_SHOWN) { opt_ach_popups = !opt_ach_popups; save_settings(); } return; }
     if (page == P_INSTALL) { if (sel == 6) { opt_update = !opt_update; WritePrivateProfileStringW(L"options", L"auto_update", opt_update ? L"1" : L"0", ini); } return; }
     if (page != P_OPTIONS) return;
@@ -813,7 +824,7 @@ static void activate(void) {
         else if (sel == 2) { page = P_CONTROLS; sel = 0; } else if (sel == 3) { ach_load(); page = P_ACH; sel = 0; ach_top = 0; }
         else if (sel == 4) { page = P_INSTALL; sel = 0; } else PostQuitMessage(0); break;
     case P_ACH: if (sel == ACH_SHOWN) change(1); else if (sel > ACH_SHOWN) back(); break;
-    case P_CONTROLS: if (sel == 3) back(); else if (sel == 1) edit_keys(); else change(1); break;
+    case P_CONTROLS: if (sel == 6) back(); else if (sel == 1) edit_keys(); else change(1); break;
     case P_OPTIONS: if (sel == O_BACK) back(); else change(1); break;
     case P_INSTALL:
         if (sel == 0) start_setup(1);
@@ -1107,6 +1118,8 @@ static int value_row(int **v, const wchar_t *const **names, int *count) {
     if (page == P_OPTIONS && sel >= 0 && sel < O_BACK) { *v = vars[sel]; *names = nm[sel]; *count = cnt[sel]; return 1; }
     if (page == P_CONTROLS && sel == 0) { *v = &opt_keys; *names = keys_names; *count = 3; return 1; }
     if (page == P_CONTROLS && sel == 2) { *v = &opt_mouse; *names = onoff_names; *count = 2; return 1; }
+    if (page == P_CONTROLS && (sel == 3 || sel == 4)) { *v = sel == 3 ? &opt_inv_camx : &opt_inv_camy; *names = invert_names; *count = 2; return 1; }
+    if (page == P_CONTROLS && sel == 5) { *v = &opt_inv_aimy; *names = invert_names; *count = 2; return 1; }
     if (page == P_INSTALL && sel == 6) { *v = &opt_update; *names = onoff_names; *count = 2; return 1; }
     if (page == P_ACH && sel == ACH_SHOWN) { *v = &opt_ach_popups; *names = onoff_names; *count = 2; return 1; }
     return 0;
@@ -1122,7 +1135,7 @@ static const wchar_t *card_body(void) {
         case 4: return L"Rebuild the game, change the disc, move the game folder, open the logs or save a problem report.";
         case 5: return L"Close the launcher. Your settings are saved.";
     }
-    if ((page == P_OPTIONS && sel == O_BACK) || (page == P_CONTROLS && sel == 3) || (page == P_INSTALL && sel == 7) || (page == P_ACH && sel > ACH_SHOWN)) return L"Back to the main menu.";
+    if ((page == P_OPTIONS && sel == O_BACK) || (page == P_CONTROLS && sel == 6) || (page == P_INSTALL && sel == 7) || (page == P_ACH && sel > ACH_SHOWN)) return L"Back to the main menu.";
     if (page == P_ACH && sel == ACH_SHOWN) return opt_ach_popups ? L"A card shows at the top left of the game's picture for a few seconds as each achievement is earned."
                                                                  : L"Achievements are still earned and kept, without a card in the game.";
     if (page == P_ACH) { MultiByteToWideChar(CP_UTF8, 0, at_achievements[ach_top + sel].desc, -1, b, 600); return b; }
@@ -1783,9 +1796,9 @@ static void report_problem(void) {
     render(); Image im = {(unsigned)W_, (unsigned)H_, px}; int have_pic = px && save_bmp(bmp, &im);
     char context[1024];
     snprintf(context, sizeof context, "Launcher %s\r\nInstalled: %d  Disc present: %d  CD audio track: %d  Last game exit was an error: %d\r\n"
-             "Options: resolution=%d aspect=%d window=%d filter=%d aa=%d draw_distance=%d detail=%d buttons=%d vsync=%d fast_loading=%d keyboard=%d precise_3d=%d intro_skip=%d mouse=%d achievement_popups=%d\r\n",
+             "Options: resolution=%d aspect=%d window=%d filter=%d aa=%d draw_distance=%d detail=%d buttons=%d vsync=%d fast_loading=%d keyboard=%d precise_3d=%d intro_skip=%d mouse=%d invert_camera_x=%d invert_camera_y=%d invert_aim_y=%d achievement_popups=%d\r\n",
              AT_VERSION, installed, disc_present, has_audio, game_crashed, opt_res, opt_aspect, opt_window, opt_filter, opt_aa, opt_dist, opt_detail,
-             opt_buttons, opt_vsync, opt_fast_loading, opt_keys, opt_pgxp, opt_intro, opt_mouse, opt_ach_popups);
+             opt_buttons, opt_vsync, opt_fast_loading, opt_keys, opt_pgxp, opt_intro, opt_mouse, opt_inv_camx, opt_inv_camy, opt_inv_aimy, opt_ach_popups);
     if (!rr_report_write(store, "launcher", have_pic ? bmp : NULL, "", context, out, 32768)) { DeleteFileW(bmp); notice(L"The report could not be written. Is the drive full?"); return; }
     DeleteFileW(bmp);
     wchar_t desk[MAX_PATH], copy[32768]; const wchar_t *shown = out;
