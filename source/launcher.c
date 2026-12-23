@@ -35,7 +35,7 @@
 #include "zip_extract.h"
 #include "report_zip.h"
 
-#define AT_VERSION "0.9.3"
+#define AT_VERSION "0.9.4"
 #define APP_TITLE L"Project Kida \u2014 Atlantis native recomp"
 #define EXE_NAME "SCES_035.33"
 #define EXE_NAME_W L"SCES_035.33"
@@ -672,6 +672,7 @@ static void play(void) {
                                    L"ATLANTIS_DETAIL", L"ATLANTIS_PROMPTS", L"ATLANTIS_FAST_LOADING",
                                    L"ATLANTIS_MOUSE", L"ATLANTIS_INVERT_CAMERA_X", L"ATLANTIS_INVERT_CAMERA_Y", L"ATLANTIS_INVERT_AIM_Y", L"ATLANTIS_INTRO_SKIP", L"ATLANTIS_ACH_POPUPS", L"ATLANTIS_ACHIEVEMENTS"};
     for (size_t i = 0; i < sizeof env / sizeof *env; i++) SetEnvironmentVariableW(env[i], NULL);
+    SetEnvironmentVariableW(L"ATLANTIS_VERSION", L"" AT_VERSION);   /* for RecompLauncher (at_recomplauncher.c) */
     swprintf(cmd, 65536, L"\"%ls\" --game \"%ls\" --no-launcher", exe, cfg);
     wchar_t log[32768]; join(log, store, L"runtime.log");
     SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, TRUE};

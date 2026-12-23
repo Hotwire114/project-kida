@@ -788,6 +788,44 @@ void __wrap_func_8005C828(CPUState *cpu) {
     __real_func_8005C828(cpu);
 }
 
+/* The doorway test 0x8005C2F8, for a doorway partly behind the camera: it is off screen when all four corners
+ * are beyond 3 x depth on one side. The 4:3 picture's edge is at 256 / 97 = 2.6 x depth, 16:9's at 3.5, so the
+ * next room vanished while still in the sides (issue #1, Fire: a wall and 220 polygons behind it). For
+ * such a doorway the camera's sideways axis is scaled by the picture's width during the test; it takes no screen
+ * position from it then. Like 0x8005B430 it runs in pieces, so the axis is put back when it returns to its caller. */
+void __real_func_8005C2F8(CPUState *cpu);
+static uint32_t at_door_ra, at_door_keep[3];
+void __wrap_func_8005C2F8(CPUState *cpu) {
+    if (cpu->pc == 0u || cpu->pc == 0x8005C2F8u) {
+        static int old = -1;
+        if (old < 0) old = getenv("ATLANTIS_OLDDOOR") != NULL;
+        const int m = old ? 0 : psx_ws_x_margin();
+        at_door_ra = 0;
+        if (m > 0) {
+            const uint32_t q = cpu->gpr[4] + 8u, r0 = cpu->gte_ctrl[0], r1 = cpu->gte_ctrl[1];
+            const uint32_t r3 = cpu->gte_ctrl[3], r4 = cpu->gte_ctrl[4];
+            int behind = 0;
+            for (uint32_t i = 0; i < 4; i++) {
+                int64_t d[3];
+                for (uint32_t k = 0; k < 3; k++) d[k] = (int32_t)(at_r32(q + i * 12u + k * 4u) - at_r32(0x80096FE0u + k * 4u));
+                behind += (int16_t)r3 * d[0] + (int16_t)(r3 >> 16) * d[1] + (int16_t)r4 * d[2] + (int64_t)(int32_t)cpu->gte_ctrl[7] * 4096 < 0;
+            }
+            if (behind > 0 && behind < 4) {
+                const int w = 256 + m;
+                at_door_keep[0] = r0; at_door_keep[1] = r1; at_door_keep[2] = cpu->gte_ctrl[5]; at_door_ra = cpu->gpr[31];
+                cpu->gte_ctrl[0] = (uint32_t)(uint16_t)((int16_t)r0 * 256 / w) | ((uint32_t)(uint16_t)((int16_t)(r0 >> 16) * 256 / w) << 16);
+                cpu->gte_ctrl[1] = (uint32_t)(uint16_t)((int16_t)r1 * 256 / w) | (r1 & 0xFFFF0000u);
+                cpu->gte_ctrl[5] = (uint32_t)((int64_t)(int32_t)at_door_keep[2] * 256 / w);
+            }
+        }
+    }
+    __real_func_8005C2F8(cpu);
+    if (at_door_ra && cpu->pc == at_door_ra) {
+        at_door_ra = 0;
+        cpu->gte_ctrl[0] = at_door_keep[0]; cpu->gte_ctrl[1] = at_door_keep[1]; cpu->gte_ctrl[5] = at_door_keep[2];
+    }
+}
+
 /* Pause and backpack in widescreen. Those screens clear the frame and redraw the frozen game
  * picture from a 512-wide grey copy in RAM, tinted by the sprite colour, so the side bands of
  * the wide surface came out black. On the first clear of each buffer after the screen opens,

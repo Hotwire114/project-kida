@@ -50,7 +50,7 @@ Some antivirus programs (Norton, for example) hold a newly built, unsigned exe o
 
 ### Picture
 - **Widescreen 16:9 and 21:9.** A real wider view of each level (not stretched): the scenery and characters at the sides are drawn, and the HUD keeps its shape. The pause and backpack screens fill the width too. The title and menus are painted for 4:3, so they stay 4:3 with a soft blur of themselves at the sides, and movies are enlarged to fill as much of the screen as they can.
-- **Draw distance and detail.** **Draw distance** (Original, Far, Farthest) draws scenery up to four times further away, and **Detail** (Original, High, Highest) keeps objects' full, textured shapes much further from the camera instead of swapping them for flat, simpler ones. Far and Highest are the defaults, with no cost to the frame rate. See the comparison above.
+- **Draw distance and detail.** **Draw distance** (Original, Far, Farthest) draws scenery up to four times further away, and **Detail** (Original, High, Highest) keeps objects' full, textured shapes much further from the camera instead of swapping them for flat, simpler ones. Far and Highest are the defaults. On a slow processor, setting both to Original gives about 15% more speed. See the comparison above.
 - **Render resolution** from native up to 4K, **anti-aliasing** (FXAA, FXAA HQ) and **texture filters** (Sharp, Smooth, xBR). Window, borderless or fullscreen, and V-Sync.
 - **Precise 3D.** Polygons keep their exact positions instead of the PlayStation's whole-pixel wobble, and textures no longer warp across walls and floors.
 - **Sharp pause and backpack screens.** The game's frozen picture behind them is kept at your resolution instead of dropping to the PlayStation's.
@@ -95,6 +95,8 @@ Some antivirus programs (Norton, for example) hold a newly built, unsigned exe o
 | `source/at_pcmenu.c` | The PC OPTIONS page inside the game, and the mouse in the game's menus. |
 | `source/at_prompts.c` | The button pictures: drawn in code at start, then swapped in for the game's own. |
 | `source/at_achievements.c`, `at_achievements.h` | Achievements: what the game is watched for, the card, and `achievements.ini` / `achievements.json` (the list and points are shared with the launcher). |
+| `source/at_recomplauncher.c`, `at_recomplauncher.h` | Reports achievements to RecompLauncher when it started the game (`RL_SESSION`); does nothing otherwise. Its list is `achievements-list.json`. |
+| `source/at_pgxp_fast.h` | Speed: picks the runtime's Precise 3D routine for each instruction when the game is built instead of while it runs. Same results. |
 | `source/runtime-CMakeLists.txt` | Builds the game; patches copies of the runtime's renderer and DMA files, turns on Precise 3D for the 3D routines and, for player builds, leaves out the developer debug port. |
 | `recipe/toolkit.json` | The pinned build tools (URL, size, SHA-256). |
 

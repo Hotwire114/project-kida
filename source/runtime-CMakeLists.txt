@@ -35,7 +35,7 @@ if(WIN32)
   target_link_options(at-game PRIVATE "-Wl,--no-insert-timestamp" "-Wl,--build-id=none")
 endif()
 # 60 FPS (atlantis_pc.c): 60 Hz guest timing.
-target_sources(at-game PRIVATE atlantis_pc.c at_window.cpp at_prompts.c at_pcmenu.c at_achievements.c)
+target_sources(at-game PRIVATE atlantis_pc.c at_window.cpp at_prompts.c at_pcmenu.c at_achievements.c at_recomplauncher.c)
 target_link_libraries(at-game PRIVATE gdi32)
 target_include_directories(at-game PRIVATE "${PSXRECOMP_ROOT}/runtime/include")
 # main.cpp copy (both builds). Dynamic resolution never draws above the chosen resolution: the GL
@@ -204,7 +204,8 @@ if(_at_render_n EQUAL 0)
   message(FATAL_ERROR "Atlantis: the 3D drawing routines were not found in the generated code")
 endif()
 message(STATUS "Atlantis: precise 3D vertices from ${_at_render_n} generated file(s)")
-set_source_files_properties(${_at_render_files} PROPERTIES COMPILE_DEFINITIONS "${_at_nodbg};PSX_PGXP=1")
+set_source_files_properties(${_at_render_files} PROPERTIES COMPILE_DEFINITIONS "${_at_nodbg};PSX_PGXP=1"
+  COMPILE_OPTIONS "-include;${CMAKE_CURRENT_SOURCE_DIR}/at_pgxp_fast.h")
 target_link_options(at-game PRIVATE "-Wl,--wrap=psx_video_timing_set_pal" "-Wl,--wrap=psx_idle_note_check" "-Wl,--wrap=func_80070094" "-Wl,--wrap=func_8003EEB4" "-Wl,--wrap=func_8003E8F8" "-Wl,--wrap=func_80054FF4" "-Wl,--wrap=func_8003A220" "-Wl,--wrap=func_800691D8" "-Wl,--wrap=func_80039D74" "-Wl,--wrap=func_80039DD4" "-Wl,--wrap=func_8003F240" "-Wl,--wrap=func_800244D4" "-Wl,--wrap=func_8007020C" "-Wl,--wrap=psx_guest_cycle_scale_vblank" "-Wl,--wrap=func_800541C8" "-Wl,--wrap=func_80012224" "-Wl,--wrap=func_8005C828" "-Wl,--wrap=func_8004F320" "-Wl,--wrap=psx_pgxp_store" "-Wl,--wrap=psx_pgxp_cop2" "-Wl,--wrap=func_80063DC8")
 # Widescreen pause and backpack (gpu_gl_renderer.c copy). Those screens redraw the frozen game
 # picture from a 512-wide copy in RAM, so the native-wide side bands came out black. Two more
@@ -779,8 +780,137 @@ file(READ "${PSXRECOMP_ROOT}/runtime/src/dma.c" _at_dma)
 at_patch(_at_dma [==[#define DMA_SPU_CYCLES_PER_WORD      48u]==]
 [==[unsigned atlantis_spu_dma_cycles_per_word(void);
 #define DMA_SPU_CYCLES_PER_WORD      (atlantis_spu_dma_cycles_per_word())]==])
+# The drawing list, sent in one go (weak-PC speed). DrawOTag holds the CPU while DMA channel 2 walks the list at
+# one word a cycle, and the runtime stepped and re-scheduled every device for each word: about 1.3 million times
+# a second. Until the next device event only the list moves, so walk it word by word up to that event (each word
+# at its own cycle, as before) and step the other devices over the stretch once. atlantis_cycles.c does that half.
+at_patch(_at_dma [==[static void hold_cpu_for_gpu_linked_list(void) {]==]
+[==[static int at_ll_held;   /* the walk below moves the list itself */
+uint32_t at_hold_quiet_cycles(void);
+void at_hold_commit(uint32_t cycles, uint64_t end);
+static uint32_t hold_run_quiet(void) {
+    static int off = -1;
+    if (off < 0) off = getenv("ATLANTIS_OLDLIST") != NULL;
+    if (off) return 0;
+    at_ll_held = 1;
+    const uint32_t quiet = at_hold_quiet_cycles();
+    uint32_t n = 0;
+    uint64_t end = psx_cycle_count;
+    if (quiet > 2u) {
+        const uint32_t room = quiet - 1u;   /* the event itself is left to the runtime's own step */
+        psx_in_device_service = 1;
+        g_dma_exec_depth++;
+        while (n < room && gpu_linked_list.active && ((channels[2].chcr >> 24) & 1u) && channel_enabled(2)) {
+            const uint32_t d = dma_gpu_ll_cycles_to_event(&gpu_linked_list);
+            if (d > room - n) break;
+            psx_cycle_count += d; end += d; n += d;
+            g_dma_cur_ch = 2;
+            g_dma_cur_madr = gpu_linked_list.current_addr;
+            g_dma_cur_bcr = channels[2].bcr;
+            g_dma_initiator_pc = s_dma_ch_initiator_pc[2];
+            dma_gpu_ll_advance(&gpu_linked_list, d, &gpu_ll_ops, NULL);
+            if (psx_cycle_count != end) break;
+        }
+        g_dma_cur_ch = -1;
+        g_dma_exec_depth--;
+        if (n) at_hold_commit(n, end);
+        psx_in_device_service = 0;
+    }
+    at_ll_held = 0;
+    return n;
+}
+static void hold_cpu_for_gpu_linked_list(void) {]==])
+at_patch(_at_dma [==[        const uint32_t moved = gpu_linked_list.total_words;
+        psx_advance_cycles(]==]
+[==[        const uint32_t ran = hold_run_quiet();
+        steps += ran;
+        if (ran && !gpu_linked_list.active) break;
+        const uint32_t moved = gpu_linked_list.total_words;
+        psx_advance_cycles(]==])
+at_patch(_at_dma [==[    if (gpu_linked_list.active && ((channels[2].chcr >> 24) & 1u) &&
+        channel_enabled(2)) {
+        g_dma_cur_ch = 2;]==]
+[==[    if (!at_ll_held && gpu_linked_list.active && ((channels[2].chcr >> 24) & 1u) &&
+        channel_enabled(2)) {
+        g_dma_cur_ch = 2;]==])
+at_patch(_at_dma [==[    if (gpu_linked_list.active && ((channels[2].chcr >> 24) & 1u) &&
+        channel_enabled(2)) {
+        uint32_t d = dma_gpu_ll_cycles_to_event(&gpu_linked_list);]==]
+[==[    if (!at_ll_held && gpu_linked_list.active && ((channels[2].chcr >> 24) & 1u) &&
+        channel_enabled(2)) {
+        uint32_t d = dma_gpu_ll_cycles_to_event(&gpu_linked_list);]==])
+string(PREPEND _at_dma "#include <stdlib.h>\n")
+get_target_property(_at_srcs at-game SOURCES)
+list(FILTER _at_srcs EXCLUDE REGEX "[/\\]runtime[/\\]src[/\\](psx_cycles[.]c|pgxp[.]cpp)$")
+set_property(TARGET at-game PROPERTY SOURCES "${_at_srcs}")
+file(READ "${PSXRECOMP_ROOT}/runtime/src/psx_cycles.c" _at_cycles)
+string(APPEND _at_cycles [==[
+/* The held drawing list (dma.c copy, hold_run_quiet). Cycles until another device's next event; 0 = not now. */
+uint32_t at_hold_quiet_cycles(void) {
+    psx_cyc_batch_flush();
+    if (s_devices_synced_cycle != psx_cycle_count || g_psx_guest_time_frozen || s_in_device_service ||
+        g_event_step_conservative) return 0;
+    const uint32_t q = devices_cycles_to_next_internal_event();
+    return q > PSX_DEADLINE_HARD_CAP ? PSX_DEADLINE_HARD_CAP : q;
+}
+/* The other devices over the stretch the list has just walked; psx_cycle_count is already there. */
+void at_hold_commit(uint32_t cycles, uint64_t end) {
+    sio_advance(cycles);
+    cdrom_advance(cycles);
+    dma_advance(cycles);
+    timers_advance(cycles);
+    interrupts_advance_cycles(cycles);
+    psx_spu_sample_event_service();
+    interrupts_service_scheduled_events();
+    s_devices_synced_cycle = end;
+    psx_devices_recompute_deadline();
+}
+]==])
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/atlantis_cycles.c" "${_at_cycles}")
+# Precise 3D: a copy of the hook for each kind of instruction, see at_pgxp_fast.h.
+file(READ "${PSXRECOMP_ROOT}/runtime/src/pgxp.cpp" _at_pgxp)
+at_patch(_at_pgxp "static int g_pgxp_active = 0;" "extern \"C\" { int g_pgxp_active = 0; }\n#define AT_INL __attribute__((always_inline)) inline")
+at_patch(_at_pgxp "static void alu_bitwise(" "static AT_INL void alu_bitwise(")
+at_patch(_at_pgxp "static int alu_scalar(" "static AT_INL int alu_scalar(")
+at_patch(_at_pgxp "static void alu_halves(uint32_t instr, uint32_t result, uint32_t s1, uint32_t s2);" "static AT_INL void alu_halves(uint32_t instr, uint32_t result, uint32_t s1, uint32_t s2);")
+at_patch(_at_pgxp "extern \"C\" void psx_pgxp_alu(struct CPUState *cpu, uint32_t instr," "static AT_INL void at_alu_body(struct CPUState *cpu, uint32_t instr,")
+at_patch(_at_pgxp "extern \"C\" void psx_pgxp_load(struct CPUState *cpu, uint32_t instr," "static AT_INL void at_load_body(struct CPUState *cpu, uint32_t instr,")
+at_patch(_at_pgxp "extern \"C\" void psx_pgxp_store(struct CPUState *cpu, uint32_t instr," "static AT_INL void at_store_body(struct CPUState *cpu, uint32_t instr,")
+at_patch(_at_pgxp [==[                        const PGXPValue *b, uint32_t s2, uint32_t result) {
+    pv_reset(dst, result);]==]
+[==[                        const PGXPValue *b, uint32_t s2, uint32_t result) {
+    pv_reset(dst, result);
+    if (!pv_live(a) && !pv_live(b)) {   /* nothing tracked to carry: only an exactly-zero half counts */
+        dst->flags = (uint16_t)((result & 0xFFFFu ? 0 : PGXP_F_VX) | (result >> 16 ? 0 : PGXP_F_VY));
+        return;
+    }]==])
+string(APPEND _at_pgxp [==[
+extern "C" {
+void psx_pgxp_alu(struct CPUState *cpu, uint32_t i, uint32_t r, uint32_t a, uint32_t b) { at_alu_body(cpu, i, r, a, b); }
+void psx_pgxp_load(struct CPUState *cpu, uint32_t i, uint32_t a, uint32_t v) { at_load_body(cpu, i, a, v); }
+void psx_pgxp_store(struct CPUState *cpu, uint32_t i, uint32_t a, uint32_t v) { at_store_body(cpu, i, a, v); }
+/* The same bodies with the kind of instruction fixed, so the compiler drops the rest. */
+#define X(n) void at_pgxp_s##n(uint32_t i, uint32_t r, uint32_t a, uint32_t b) { at_alu_body(nullptr, (i & 0x03FFFFC0u) | 0x##n##u, r, a, b); }
+AT_PGXP_SPECIAL(X)
+#undef X
+#define X(n) void at_pgxp_i##n(uint32_t i, uint32_t r, uint32_t a, uint32_t b) { at_alu_body(nullptr, (i & 0x03FFFFFFu) | (0x##n##u << 26), r, a, b); }
+AT_PGXP_IMM(X)
+#undef X
+#define X(n) void at_pgxp_l##n(uint32_t i, uint32_t a, uint32_t v) { at_load_body(nullptr, (i & 0x03FFFFFFu) | (0x##n##u << 26), a, v); }
+AT_PGXP_LOADS(X)
+#undef X
+#define X(n) void at_pgxp_l##n(uint32_t i, uint32_t a, uint32_t v) { at_store_body(nullptr, (i & 0x03FFFFFFu) | (0x##n##u << 26), a, v); }
+AT_PGXP_STORES(X)
+#undef X
+}
+]==])
+string(PREPEND _at_pgxp "#define PSX_PGXP 1\n#include \"${CMAKE_CURRENT_SOURCE_DIR}/at_pgxp_fast.h\"\n")
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/atlantis_pgxp.cpp" "${_at_pgxp}")
+target_sources(at-game PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/atlantis_cycles.c" "${CMAKE_CURRENT_BINARY_DIR}/atlantis_pgxp.cpp")
+set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/atlantis_cycles.c" "${CMAKE_CURRENT_BINARY_DIR}/atlantis_pgxp.cpp" PROPERTIES
+  INCLUDE_DIRECTORIES "${PSXRECOMP_ROOT}/runtime/src")
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/atlantis_dma.c" "${_at_dma}")
 target_sources(at-game PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/atlantis_dma.c")
 set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/atlantis_dma.c" PROPERTIES
   INCLUDE_DIRECTORIES "${PSXRECOMP_ROOT}/runtime/src")
-target_link_options(at-game PRIVATE "-Wl,--wrap=gr_wide_clear" "-Wl,--wrap=func_80045044" "-Wl,--wrap=func_8004629C" "-Wl,--wrap=func_80045FB0" "-Wl,--wrap=func_8005B5D0" "-Wl,--wrap=func_8005B430" "-Wl,--wrap=gr_draw_textured_rect" "-Wl,--wrap=func_80051C04" "-Wl,--wrap=sio_set_pad_state_slot" "-Wl,--wrap=sio_set_pad_sticks" "-Wl,--wrap=gl_renderer_present" "-Wl,--wrap=host_osd_image" "-Wl,--wrap=host_osd_needs_present")
+target_link_options(at-game PRIVATE "-Wl,--wrap=psx_frontend_on_savestate_loaded" "-Wl,--wrap=func_8005C2F8" "-Wl,--wrap=gr_wide_clear" "-Wl,--wrap=func_80045044" "-Wl,--wrap=func_8004629C" "-Wl,--wrap=func_80045FB0" "-Wl,--wrap=func_8005B5D0" "-Wl,--wrap=func_8005B430" "-Wl,--wrap=gr_draw_textured_rect" "-Wl,--wrap=func_80051C04" "-Wl,--wrap=sio_set_pad_state_slot" "-Wl,--wrap=sio_set_pad_sticks" "-Wl,--wrap=gl_renderer_present" "-Wl,--wrap=host_osd_image" "-Wl,--wrap=host_osd_needs_present")

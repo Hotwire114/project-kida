@@ -42,6 +42,7 @@
 #include <time.h>
 #include <windows.h>
 #include "at_achievements.h"
+#include "at_recomplauncher.h"
 
 extern uint8_t *g_psx_ram;
 
@@ -83,6 +84,8 @@ static void load(void) {
     }
     green = (uint32_t)GetPrivateProfileIntA("progress", "green", 0, ini) & STORY_BITS;
     lives = (uint32_t)GetPrivateProfileIntA("progress", "lives", 0, ini) & STORY_BITS;
+    at_rl_start();
+    for (int i = 0; i < AT_A_COUNT; i++) if (unlocked[i]) at_rl_event(at_achievements[i].id, 1);
 }
 static void json_str(FILE *f, const char *s) {
     fputc('"', f); for (; *s; s++) { if (*s == '"' || *s == '\\') fputc('\\', f); fputc(*s, f); } fputc('"', f);
@@ -113,8 +116,11 @@ static void save(void) {
 
 /* ---- Unlocks -------------------------------------------------------------------------------- */
 static int queue[AT_A_COUNT + 1], queue_n;
-static void unlock(int i) {
+/* live: earned at this moment, not found in a loaded save. RecompLauncher also hears of one earned again
+ * live: there it moves up from Casual to Ranked. */
+static void unlock(int i, int live) {
     load();
+    if (live || !unlocked[i]) at_rl_event(at_achievements[i].id, !live);
     if (unlocked[i]) return;
     unlocked[i] = (long long)time(NULL);
     save();
@@ -141,7 +147,7 @@ static void backpack_vblank(int level) {
     if (inv_level == level && c < inv_crystals && (w & ~inv_weapons)) {
         unsigned k = 0; while (!((w & ~inv_weapons) >> k & 1u)) k++;
         fprintf(stdout, "atlantis: combined a crystal into item kind 0x%X\n", (unsigned)powered[k]); fflush(stdout);
-        unlock(AT_A_CHARGED);
+        unlock(AT_A_CHARGED, 1);
     }
     inv_level = level; inv_crystals = c; inv_weapons = w;
 }
@@ -252,7 +258,7 @@ static int preview_index(void) {
 static ULONGLONG card_start; static int card_key = -1;
 static void card_vblank(void) {
     const int pv = preview_index();
-    if (!popups_on() && pv < 0) { queue_n = 0; card_on = 0; return; }
+    if ((!popups_on() || at_rl_quiet()) && pv < 0) {   /* RecompLauncher shows its own pop-up */ queue_n = 0; card_on = 0; return; }
     if (!queue_n && pv >= 0) queue[queue_n++] = pv;
     if (!queue_n || !card_setup()) { card_on = 0; return; }
     const ULONGLONG now = GetTickCount64();
@@ -295,16 +301,34 @@ static int last_story = 0, prev_level = -1;
 static void level_finished(int level) {
     if (level < 2 || level > 14) return;
     fprintf(stdout, "atlantis: level %d finished\n", level); fflush(stdout);
-    unlock(AT_A_LEVEL_FIRST + (level - 2));
+    unlock(AT_A_LEVEL_FIRST + (level - 2), 1);
+}
+/* The crystals and lives a loaded game brings with it are not finds: whatever the record holds up to 2 s
+ * after the front end (or a save state) hands over to a level came from there. */
+static uint32_t seen_green, seen_lives;
+static int since_load;
+void __real_psx_frontend_on_savestate_loaded(void);
+void __wrap_psx_frontend_on_savestate_loaded(void) {
+    __real_psx_frontend_on_savestate_loaded();
+    since_load = 0; inv_level = -1;
+    at_rl_casual("save_state");
 }
 void at_ach_vblank(void) {
     if (!g_psx_ram) return;
     load();
+    at_rl_frame();
     const int level = rd8(LEVEL_NOW), demo = rd8(DEMO) != 0, cheats = (rd32(CHEATS) & 3u) != 0;
-    if (demo) { last_story = 0; prev_level = level; inv_level = -1; card_vblank(); return; }
+    static int cheated;
+    if (cheats && !cheated && !demo) at_rl_casual("cheats");
+    if (!demo) cheated = cheats;
+    if (demo) { since_load = 0; last_story = 0; prev_level = level; inv_level = -1; card_vblank(); return; }
     if (level != prev_level) {
         fprintf(stdout, "atlantis: level %d -> %d (last story level %d%s)\n", prev_level, level, last_story,
                 cheats ? ", level selector on" : ""); fflush(stdout);
+        if (level >= 2 && level <= 14 && (prev_level < 2 || prev_level > 15)) {
+            since_load = 0;
+            if (level > 2 || rd32(GREEN_BITS) || rd32(LIFE_BITS)) at_rl_save_loaded();   /* not a new game */
+        }
         if (prev_level >= 0) {
             if (level >= 2 && level <= 14) {
                 if (last_story >= 2 && level > last_story && !cheats) level_finished(last_story);
@@ -318,14 +342,19 @@ void at_ach_vblank(void) {
     }
     if (level >= 2 && level <= 14) {
         const uint32_t g = rd32(GREEN_BITS) & STORY_BITS, l = rd32(LIFE_BITS) & STORY_BITS;
+        const int playing = since_load >= 100, found = playing && (g & ~seen_green), life = playing && (l & ~seen_lives);
+        if (!playing) since_load++;
+        seen_green = g; seen_lives = l;
         if ((g | green) != green || (l | lives) != lives) {
             green |= g; lives |= l; save();
             fprintf(stdout, "atlantis: green crystals %d (%05X), extra lives %d (%05X)\n", bits(green), green, bits(lives), lives); fflush(stdout);
         }
-        if (bits(green) >= 1) unlock(AT_A_GREEN_1);
-        if (bits(green) >= 7) unlock(AT_A_GREEN_7);
-        if (bits(green) >= AT_GREEN_GOAL) unlock(AT_A_GREEN_ALL);
-        if (lives) unlock(AT_A_EXTRA_LIFE);
+        static const int goal[3] = {1, 7, AT_GREEN_GOAL};   /* AT_A_GREEN_1, _7, _ALL */
+        for (int i = 0; i < 3; i++) {
+            const int a = AT_A_GREEN_1 + i;
+            if (!unlocked[a] ? bits(green) >= goal[i] : found && bits(g) >= goal[i]) unlock(a, found);
+        }
+        if (lives && (!unlocked[AT_A_EXTRA_LIFE] || life)) unlock(AT_A_EXTRA_LIFE, life);
         backpack_vblank(level);
     } else inv_level = -1;
     card_vblank();

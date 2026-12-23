@@ -23,8 +23,9 @@ import setup_report
 EXE_NAME = 'SCES_035.33'
 EXE_HASH = '4d6a1bd8e8930e26c089af040ec48472e1d2792c36d2b6a5af5485069cff6c07'
 FRAMEWORK_REVISION = '7b3b1ea2869721d9d1fe546778952db3820c077d'
-BUILD_ID = 'at-pc-0.7'   # bump with any change that needs every player's game rebuilt
-SOURCES = ['atlantis_pc.c', 'at_window.cpp', 'at_prompts.c', 'at_pcmenu.c', 'at_achievements.c', 'at_achievements.h']
+BUILD_ID = 'at-pc-0.8'   # bump with any change that needs every player's game rebuilt
+SOURCES = ['atlantis_pc.c', 'at_window.cpp', 'at_prompts.c', 'at_pcmenu.c', 'at_achievements.c', 'at_achievements.h',
+           'at_recomplauncher.c', 'at_recomplauncher.h', 'at_pgxp_fast.h']
 
 ap = argparse.ArgumentParser(description=__doc__)
 ap.add_argument('--data-root', type=pathlib.Path, required=True)
