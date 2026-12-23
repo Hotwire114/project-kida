@@ -1437,7 +1437,8 @@ static void poll_work(void) {
  * ProjectKida.old.exe (deleted on the next start), the shipped folders and files are replaced,
  * and the new launcher starts with the same arguments plus --updated-from <old version>. Any
  * failure leaves the current install as it was. The store, saves and launcher.ini are never
- * touched. A development folder (.git or .gitignore next to the exe) is checked, never replaced.
+ * touched. A development folder (.git or .kida-dev next to the exe) is checked, never replaced.
+ * (Up to 0.9.3 a .gitignore counted too, and the release zips had one, so no install ever updated.)
  * Off: launcher.ini [options] auto_update=0, or --no-update.
  * On start, if local-build.json's build_id differs from tools\install_game.py's BUILD_ID, the
  * game is rebuilt (start_setup(1)), after the update check so an update doesn't rebuild twice.
@@ -1449,7 +1450,7 @@ static void poll_work(void) {
 #include <stdarg.h>
 /* The release repository on GitHub. */
 #define UPD_REPO "Hotwire114/project-kida"
-static const wchar_t *upd_items[] = {L"tools", L"source", L"recipe", L"licences", L"docs", L"README.md", L"LICENSE", L"Build-Launcher.ps1"};
+static const wchar_t *upd_items[] = {L"tools", L"source", L"recipe", L"licences", L"docs", L"achievements-list.json", L"README.md", L"LICENSE", L"Build-Launcher.ps1"};
 #define UPD_NITEMS (int)(sizeof upd_items / sizeof *upd_items)
 static wchar_t upd_log_path[32768], upd_root[32768];
 static volatile LONG upd_state;       /* 0 off, 1 checking, 2 downloading, 3 staged, 4 nothing to do, 5 applying, 6 restarting */
@@ -1585,7 +1586,7 @@ static int upd_move(const wchar_t *src, const wchar_t *dst) {
     if (MoveFileExW(src, dst, MOVEFILE_COPY_ALLOWED)) return 1;
     return upd_isdir(src) && upd_copy_tree(src, dst);
 }
-static int upd_is_dev(const wchar_t *app) { wchar_t p[32768], q[32768]; join(p, app, L".git"); join(q, app, L".gitignore"); return GetFileAttributesW(p) != INVALID_FILE_ATTRIBUTES || exists(q); }
+static int upd_is_dev(const wchar_t *app) { wchar_t p[32768], q[32768]; join(p, app, L".git"); join(q, app, L".kida-dev"); return GetFileAttributesW(p) != INVALID_FILE_ATTRIBUTES || exists(q); }
 /* Start of every run: delete *.old.exe left by an update, put back anything an interrupted
  * update set aside. Returns how many old exes could not be deleted yet (still running). */
 static int upd_cleanup(const wchar_t *app) {
@@ -1601,7 +1602,7 @@ static int upd_cleanup(const wchar_t *app) {
 /* Swaps a staged release into app. All or nothing: on any failure everything is put back. */
 static int upd_apply(const wchar_t *root, const wchar_t *app) {
     wchar_t s[32768], a[32768], b[32768], exe[32768], oldexe[32768]; int moved[UPD_NITEMS] = {0}, tried[UPD_NITEMS] = {0}, exe_moved = 0, exe_tried = 0, i;
-    if (upd_is_dev(app)) { upd_log("apply: %ls is a development folder (.git/.gitignore); not replacing it", app); return 0; }
+    if (upd_is_dev(app)) { upd_log("apply: %ls is a development folder (.git/.kida-dev); not replacing it", app); return 0; }
     join(a, app, L".update-probe"); HANDLE h = CreateFileW(a, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL);
     if (h == INVALID_HANDLE_VALUE) { upd_log("apply: the app folder is not writable"); return 0; } CloseHandle(h);
     for (i = 0; i < UPD_NITEMS; i++) {          /* 1: set the old files aside (renames in the app folder) */
